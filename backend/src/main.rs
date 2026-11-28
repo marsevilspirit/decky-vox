@@ -1,18 +1,17 @@
-use decky_vox_core::engine::{EngineEvent, VoxtypeEngine, VoxtypePaths};
-use decky_vox_core::model::{self, ModelEvent};
+use decky_vox_core::cloud::CloudConfig;
+use decky_vox_core::engine::{clean_legacy_transcripts, CloudEngine, EngineEvent};
 use decky_vox_core::protocol::{
     parse_request, write_message, ErrorBody, ParseError, Request, Response, MAX_LINE_BYTES,
     PROTOCOL_VERSION,
 };
-use decky_vox_core::service::{Effect, Service};
+use decky_vox_core::service::Service;
 use decky_vox_core::settings::SettingsStore;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -27,8 +26,6 @@ struct Args {
     settings_dir: PathBuf,
     runtime_dir: PathBuf,
     log_dir: PathBuf,
-    voxtype_cpu: PathBuf,
-    voxtype_vulkan: PathBuf,
 }
 
 fn main() {
@@ -47,29 +44,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let instance_id = Uuid::new_v4().to_string();
     let (engine_tx, engine_rx) = mpsc::channel::<EngineEvent>();
-    let (model_tx, model_rx) = mpsc::channel::<ModelEvent>();
-    let engine = VoxtypeEngine::new(
-        VoxtypePaths {
-            cpu_binary: args.voxtype_cpu,
-            vulkan_binary: args.voxtype_vulkan,
-            settings_dir: args.settings_dir.clone(),
-            runtime_dir: args.runtime_dir,
-            audio_runtime_dir: host_audio_runtime_dir(),
-            log_dir: args.log_dir,
-            instance_id: instance_id.clone(),
-        },
-        engine_tx,
-    )?;
+    clean_legacy_transcripts(&args.runtime_dir)?;
+    let config = CloudConfig::load(&args.settings_dir);
+    let cloud_configured = config.is_some();
+    let engine = CloudEngine::new(config, host_audio_runtime_dir(), engine_tx);
     let store = SettingsStore::new(&args.settings_dir);
-    let mut service = Service::new(engine, store, args.settings_dir.clone(), instance_id)?;
+    let mut service = Service::new(engine, store, instance_id, cloud_configured)?;
 
     let (input_tx, input_rx) = mpsc::channel();
     std::thread::spawn(move || read_stdin(input_tx));
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
     let mut handshaken = false;
-    let mut model_cancel: Option<Arc<AtomicBool>> = None;
-    let mut model_thread: Option<std::thread::JoinHandle<()>> = None;
 
     'actor: loop {
         if handshaken {
@@ -78,22 +64,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     write_message(&mut writer, &event)?;
                 }
             }
-            while let Ok(event) = model_rx.try_recv() {
-                let finished = matches!(event, ModelEvent::Finished { .. });
-                for event in service.handle_model_event(event) {
-                    write_message(&mut writer, &event)?;
-                }
-                if finished {
-                    model_cancel = None;
-                    if let Some(thread) = model_thread.take() {
-                        let _ = thread.join();
-                    }
-                }
-            }
         }
 
-        // No engine or download is running while idle: sleep until a request
-        // or stdin EOF arrives instead of waking the core 25 times per second.
+        // Sleep until a request when idle. Only active sessions need event polling.
         let incoming = if service.has_background_work() {
             input_rx.recv_timeout(Duration::from_millis(40))
         } else {
@@ -156,33 +129,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         write_message(&mut writer, &Response::success(request.id, result.value))?;
                         if request.method == "hello" {
                             handshaken = true;
-                            // The hello response is already line-flushed above. Only
-                            // now may potentially slow local model/daemon startup run.
                             for event in service.activate_auto_start() {
                                 write_message(&mut writer, &event)?;
                             }
                         }
                         for event in result.events {
                             write_message(&mut writer, &event)?;
-                        }
-                        for effect in result.effects {
-                            match effect {
-                                Effect::InstallModel { model } => {
-                                    let cancel = Arc::new(AtomicBool::new(false));
-                                    model_thread = Some(model::spawn_install(
-                                        args.settings_dir.clone(),
-                                        model,
-                                        cancel.clone(),
-                                        model_tx.clone(),
-                                    ));
-                                    model_cancel = Some(cancel);
-                                }
-                                Effect::CancelModel => {
-                                    if let Some(cancel) = &model_cancel {
-                                        cancel.store(true, Ordering::Release);
-                                    }
-                                }
-                            }
                         }
                         if result.shutdown {
                             break 'actor;
@@ -204,21 +156,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if let Some(cancel) = model_cancel {
-        cancel.store(true, Ordering::Release);
-    }
-    // Do not wait indefinitely on a blocked network read. The process exit closes it;
-    // completed workers are joined in the normal Finished path above.
-    drop(model_thread);
     Ok(())
 }
 
 fn install_parent_death_signal() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        // Install this before any potentially blocking model hash or engine
-        // startup. If Decky's Python bridge dies, SIGTERM must interrupt the
-        // core even while its stdin thread cannot yet observe EOF.
+        // If the Python bridge dies, the core must exit even while waiting on audio.
         if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) } == -1 {
             return Err(io::Error::last_os_error());
         }
@@ -330,14 +274,10 @@ impl Args {
                 return Err(format!("duplicate argument {flag}"));
             }
         }
-        let plugin_dir = required_absolute(&mut values, "--plugin-dir")?;
+        required_absolute(&mut values, "--plugin-dir")?;
         let settings_dir = required_absolute(&mut values, "--settings-dir")?;
         let runtime_dir = required_absolute(&mut values, "--runtime-dir")?;
         let log_dir = required_absolute(&mut values, "--log-dir")?;
-        let voxtype_cpu = optional_absolute(&mut values, "--voxtype-cpu")?
-            .unwrap_or_else(|| plugin_dir.join("bin").join("voxtype"));
-        let voxtype_vulkan = optional_absolute(&mut values, "--voxtype-vulkan")?
-            .unwrap_or_else(|| plugin_dir.join("bin").join("voxtype-vulkan"));
         if let Some(flag) = values.keys().next() {
             return Err(format!("unknown argument {flag}"));
         }
@@ -345,8 +285,6 @@ impl Args {
             settings_dir,
             runtime_dir,
             log_dir,
-            voxtype_cpu,
-            voxtype_vulkan,
         })
     }
 }
@@ -356,16 +294,6 @@ fn required_absolute(values: &mut HashMap<String, String>, flag: &str) -> Result
         .remove(flag)
         .ok_or_else(|| format!("missing required argument {flag}"))?;
     absolute_path(flag, value)
-}
-
-fn optional_absolute(
-    values: &mut HashMap<String, String>,
-    flag: &str,
-) -> Result<Option<PathBuf>, String> {
-    values
-        .remove(flag)
-        .map(|value| absolute_path(flag, value))
-        .transpose()
 }
 
 fn absolute_path(flag: &str, value: String) -> Result<PathBuf, String> {

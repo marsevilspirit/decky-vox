@@ -1,4 +1,3 @@
-import hashlib
 import json
 import stat
 import struct
@@ -36,50 +35,32 @@ class CheckZipTests(unittest.TestCase):
     def tearDown(self):
         self.temporary_directory.cleanup()
 
-    def write_fixture(self, core_machine=62, omit=None):
+    def write_fixture(self, core_machine=62, omit=None, extra=None):
         omit = omit or set()
         core = fake_elf(core_machine)
-        cpu = fake_elf()
-        vulkan = fake_elf()
-        binaries = {
-            "bin/decky-vox-core": core,
-            "bin/voxtype": cpu,
-            "bin/voxtype-vulkan": vulkan,
-        }
-        package = {
-            "name": "decky-vox",
-            "remote_binary_bundling": True,
-            "remote_binary": [
-                {
-                    "name": "voxtype",
-                    "sha256hash": hashlib.sha256(cpu).hexdigest(),
-                },
-                {
-                    "name": "voxtype-vulkan",
-                    "sha256hash": hashlib.sha256(vulkan).hexdigest(),
-                },
-            ],
-        }
+        package = {"name": "decky-vox"}
         plugin = {"name": "Decky Vox", "flags": []}
 
         with zipfile.ZipFile(self.zip_path, "w") as archive:
             for relative in sorted(REQUIRED_FILES):
                 if relative in omit:
                     continue
-                if relative in binaries:
-                    add_file(archive, relative, binaries[relative], executable=True)
+                if relative == "bin/decky-vox-core":
+                    add_file(archive, relative, core, executable=True)
                 elif relative == "package.json":
                     add_file(archive, relative, json.dumps(package).encode())
                 elif relative == "plugin.json":
                     add_file(archive, relative, json.dumps(plugin).encode())
                 else:
                     add_file(archive, relative)
+            if extra:
+                add_file(archive, extra)
 
     def test_accepts_complete_x86_64_fixture(self):
         self.write_fixture()
         messages = validate(self.zip_path)
         self.assertIn(
-            "verified executable ELF64 x86-64 core and voxtype binaries", messages
+            "verified executable ELF64 x86-64 core", messages
         )
 
     def test_rejects_missing_runtime_file(self):
@@ -91,6 +72,13 @@ class CheckZipTests(unittest.TestCase):
         self.write_fixture(core_machine=183)
         with self.assertRaisesRegex(ZipValidationError, "not x86-64 ELF"):
             validate(self.zip_path)
+
+    def test_rejects_local_models_and_private_configuration(self):
+        for relative in ("bin/voxtype", "data/ggml-small.bin", "settings/cloud.json"):
+            with self.subTest(relative=relative):
+                self.write_fixture(extra=relative)
+                with self.assertRaises(ZipValidationError):
+                    validate(self.zip_path)
 
 
 if __name__ == "__main__":

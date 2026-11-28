@@ -1,6 +1,6 @@
 import type { CoreSnapshot } from "./backend";
 
-export const PROTOCOL_VERSION = 1 as const;
+export const PROTOCOL_VERSION = 2 as const;
 
 export function parseSnapshotResult(value: unknown): CoreSnapshot {
   const raw = asRecord(value);

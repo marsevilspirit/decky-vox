@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+from pathlib import Path
 import signal
 import sys
 import tempfile
@@ -20,6 +21,8 @@ async def fake_emit(name, *args):
 
 fake_decky.emit = fake_emit
 sys.modules["decky"] = fake_decky
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "py_modules"))
 
 import main  # noqa: E402  (decky must be installed in sys.modules first)
 
@@ -75,19 +78,19 @@ class FakeProcess:
         method = request["method"]
         if method == "hello":
             result = {
-                "protocol_version": 1,
+                "protocol_version": main.PROTOCOL_VERSION,
                 "instance_id": INSTANCE_ID,
                 "capabilities": ["settings", "recording"],
             }
         elif method == "get_snapshot":
             result = {
-                "protocol_version": 1,
+                "protocol_version": main.PROTOCOL_VERSION,
                 "instance_id": INSTANCE_ID,
                 "seq": 0,
                 "settings": {},
                 "phase": "stopped",
                 "enabled": False,
-                "model_installed": False,
+                "cloud_configured": False,
                 "engine_backend": None,
                 "error": None,
             }
@@ -109,7 +112,7 @@ class FakeProcess:
     def respond(self, request_id, result, delay=0):
         self.send(
             {
-                "v": 1,
+                "v": main.PROTOCOL_VERSION,
                 "kind": "response",
                 "id": request_id,
                 "ok": True,
@@ -121,7 +124,7 @@ class FakeProcess:
     def send_event(self, name, payload, seq=1, delay=0):
         self.send(
             {
-                "v": 1,
+                "v": main.PROTOCOL_VERSION,
                 "kind": "event",
                 "instance_id": INSTANCE_ID,
                 "seq": seq,
@@ -244,7 +247,7 @@ class BridgeTestCase(unittest.IsolatedAsyncioTestCase):
                 process.respond(
                     request["id"],
                     {
-                        "protocol_version": 1,
+                        "protocol_version": main.PROTOCOL_VERSION,
                         "instance_id": INSTANCE_ID,
                         "capabilities": [],
                     },
@@ -253,7 +256,7 @@ class BridgeTestCase(unittest.IsolatedAsyncioTestCase):
                 process.respond(
                     request["id"],
                     {
-                        "protocol_version": 1,
+                        "protocol_version": main.PROTOCOL_VERSION,
                         "instance_id": INSTANCE_ID,
                     },
                 )
@@ -293,7 +296,7 @@ class BridgeTestCase(unittest.IsolatedAsyncioTestCase):
                 process.respond(
                     request["id"],
                     {
-                        "protocol_version": 1,
+                        "protocol_version": main.PROTOCOL_VERSION,
                         "instance_id": INSTANCE_ID,
                         "capabilities": [],
                     },
@@ -302,7 +305,7 @@ class BridgeTestCase(unittest.IsolatedAsyncioTestCase):
                 process.respond(
                     request["id"],
                     {
-                        "protocol_version": 1,
+                        "protocol_version": main.PROTOCOL_VERSION,
                         "instance_id": INSTANCE_ID,
                     },
                     delay=0.02,
@@ -480,28 +483,24 @@ class BridgeTestCase(unittest.IsolatedAsyncioTestCase):
 
         await plugin.hello()
         await plugin.get_snapshot()
-        await plugin.update_settings({"model": "small"})
+        await plugin.update_settings({"language": "zh"})
         await plugin.set_enabled(True)
         await plugin.set_enabled(False)
         await plugin.record_start(41)
         await plugin.record_stop(41)
         await plugin.cancel_session(None)
-        await plugin.install_model("small")
-        await plugin.cancel_model()
 
         self.assertEqual(
             bridge.calls,
             [
-                ("hello", {"protocol_version": 1}, None),
+                ("hello", {"protocol_version": main.PROTOCOL_VERSION}, None),
                 ("get_snapshot", {}, None),
-                ("update_settings", {"settings": {"model": "small"}}, 90.0),
+                ("update_settings", {"settings": {"language": "zh"}}, 90.0),
                 ("set_enabled", {"enabled": True}, 90.0),
                 ("set_enabled", {"enabled": False}, None),
                 ("record_start", {"session_id": 41}, 90.0),
                 ("record_stop", {"session_id": 41}, 15.0),
                 ("cancel_session", {"session_id": None}, 90.0),
-                ("install_model", {"model": "small"}, None),
-                ("cancel_model", {}, None),
             ],
         )
 

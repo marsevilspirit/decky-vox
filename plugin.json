@@ -4,8 +4,8 @@
   "flags": [],
   "api_version": 1,
   "publish": {
-    "tags": ["voice", "dictation", "speech-to-text", "whisper", "accessibility", "microphone"],
-    "description": "Offline push-to-talk voice typing for Steam Deck with native text input and optional auto-send.",
+    "tags": ["voice", "dictation", "speech-to-text", "accessibility", "microphone"],
+    "description": "Cloud push-to-talk voice typing for Steam Deck with native text input and optional auto-send.",
     "image": "https://raw.githubusercontent.com/marsevilspirit/decky-vox/main/assets/logo.png"
   }
 }

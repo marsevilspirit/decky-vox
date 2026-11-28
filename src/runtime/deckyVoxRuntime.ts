@@ -4,7 +4,6 @@ import type {
   BridgeStatus,
   CoreEvent,
   CoreSnapshot,
-  ModelProgressPayload,
   OutputEventPayload,
 } from "../api/backend";
 import { PROTOCOL_VERSION, asRecord, parseSnapshotResult } from "../api/protocol";
@@ -17,9 +16,6 @@ import {
   normalizeSettings,
 } from "../domain/settings";
 import type { OutputMode, Settings } from "../domain/settings";
-import {
-  registerControllerInput,
-} from "./controllerInput";
 import type { ControllerInputRegistration } from "./controllerInput";
 import type { OutputCoordinator, OutputOutcome } from "./outputCoordinator";
 
@@ -40,10 +36,7 @@ export interface RuntimeState {
   enabled: boolean;
   controllerReady: boolean;
   controllerError: string | null;
-  modelInstalled: boolean;
-  modelDownloading: boolean;
-  modelProgressPercent: number | null;
-  engineBackend: string | null;
+  cloudConfigured: boolean;
   lastOutcome: OutputOutcome | null;
   error: string | null;
   bridgeCode: string | null;
@@ -59,11 +52,11 @@ type StateListener = () => void;
 
 type ControllerRegistrar = (
   handler: (event: ControllerButtonEvent) => void,
+  onReady: (ready: boolean, error: string | null) => void,
 ) => ControllerInputRegistration;
 
 interface RuntimeDependencies {
-  /** @internal Test seam; production uses SteamClient registration. */
-  registerController?: ControllerRegistrar;
+  registerController: ControllerRegistrar;
 }
 
 const INITIAL_STATE: RuntimeState = {
@@ -73,10 +66,7 @@ const INITIAL_STATE: RuntimeState = {
   enabled: false,
   controllerReady: false,
   controllerError: null,
-  modelInstalled: false,
-  modelDownloading: false,
-  modelProgressPercent: null,
-  engineBackend: null,
+  cloudConfigured: false,
   lastOutcome: null,
   error: null,
   bridgeCode: null,
@@ -108,9 +98,9 @@ export class DeckyVoxRuntime {
   constructor(
     private readonly backend: BackendClient,
     private readonly output: OutputCoordinator,
-    dependencies: RuntimeDependencies = {},
+    dependencies: RuntimeDependencies,
   ) {
-    this.registerController = dependencies.registerController ?? registerControllerInput;
+    this.registerController = dependencies.registerController;
   }
 
   start(): void {
@@ -120,7 +110,14 @@ export class DeckyVoxRuntime {
     this.removeBridgeListener = this.backend.onBridgeStatus((status) =>
       this.onBridgeStatus(status),
     );
-    this.controller = this.registerController((event) => this.onControllerEvent(event));
+    this.controller = this.registerController(
+      (event) => this.onControllerEvent(event),
+      (ready, error) => {
+        if (this.disposed) return;
+        if (!ready) this.cancelActiveSessionAndBackend();
+        this.patchState({ controllerReady: ready, controllerError: error });
+      },
+    );
     this.patchState({
       controllerReady: this.controller.ready,
       controllerError: this.controller.error,
@@ -160,10 +157,7 @@ export class DeckyVoxRuntime {
       this.cancelLocalSession();
       this.patchState({ enabled: false, phase: "stopped", error: null });
       await this.serialize(async () => {
-        // set_enabled(false) is the authoritative backend cancellation path:
-        // it drops the session and stops the daemon in one transition. Calling
-        // cancel_session first would unnecessarily restart voxtype only to stop
-        // it immediately afterwards.
+        // Disabling also cancels the active backend session.
         await this.applySnapshotResponse(this.backend.setEnabled(false));
       });
       return;
@@ -200,29 +194,6 @@ export class DeckyVoxRuntime {
       }
       await this.applySnapshotResponse(this.backend.updateSettings(updated));
     });
-  }
-
-  async installModel(): Promise<void> {
-    if (this.disposed || this.state.modelDownloading) return;
-    this.patchState({
-      modelDownloading: true,
-      modelProgressPercent: 0,
-      error: null,
-    });
-    try {
-      await this.backend.installModel(this.state.settings.model);
-    } catch (error) {
-      this.patchState({ modelDownloading: false, error: errorMessage(error) });
-    }
-  }
-
-  async cancelModelInstall(): Promise<void> {
-    if (this.disposed) return;
-    try {
-      await this.backend.cancelModel();
-    } finally {
-      this.patchState({ modelDownloading: false, modelProgressPercent: null });
-    }
   }
 
   dispose(): void {
@@ -266,7 +237,7 @@ export class DeckyVoxRuntime {
     const canStart =
       this.state.enabled &&
       this.state.phase === "ready" &&
-      !this.state.modelDownloading &&
+      this.state.cloudConfigured &&
       this.currentSession === null &&
       this.state.controllerReady &&
       this.currentInstanceId !== null;
@@ -358,14 +329,11 @@ export class DeckyVoxRuntime {
         if (payload) void this.handleOutput(payload, event.instance_id);
         break;
       }
-      case "model_progress":
-        this.applyModelProgress(event.payload);
-        break;
       case "error":
         this.applyErrorEvent(event.payload);
         break;
       default:
-        // Forward-compatible: unknown version-1 events do not change safety state.
+        // Forward-compatible: unknown protocol events do not change safety state.
         break;
     }
   }
@@ -466,20 +434,6 @@ export class DeckyVoxRuntime {
     }
   }
 
-  private applyModelProgress(value: unknown): void {
-    const payload = (asRecord(value) ?? {}) as ModelProgressPayload;
-    const percent =
-      typeof payload.percent === "number" && Number.isFinite(payload.percent)
-        ? clampPercent(payload.percent)
-        : bytesPercent(payload.downloaded_bytes, payload.total_bytes);
-    const status = payload.status?.toLowerCase();
-    this.patchState({
-      modelDownloading: status !== "completed" && status !== "cancelled" && status !== "failed",
-      modelProgressPercent: percent,
-      error: status === "failed" ? "Model download failed" : this.state.error,
-    });
-  }
-
   private applyErrorEvent(value: unknown): void {
     const payload = asRecord(value);
     const message =
@@ -489,7 +443,7 @@ export class DeckyVoxRuntime {
           ? payload.error
           : "Backend operation failed";
     this.cancelActiveSessionAndBackend();
-    this.patchState({ error: message, modelDownloading: false });
+    this.patchState({ error: message });
   }
 
   private async applySnapshotResponse(response: Promise<CoreSnapshot>): Promise<void> {
@@ -552,15 +506,7 @@ export class DeckyVoxRuntime {
       settings,
       phase,
       enabled: snapshot.enabled === true,
-      modelInstalled: snapshot.model_installed === true,
-      modelDownloading:
-        snapshot.model_installed === true || phase === "failed"
-          ? false
-          : this.state.modelDownloading,
-      modelProgressPercent:
-        snapshot.model_installed === true ? 100 : this.state.modelProgressPercent,
-      engineBackend:
-        typeof snapshot.engine_backend === "string" ? snapshot.engine_backend : null,
+      cloudConfigured: snapshot.cloud_configured === true,
       error: snapshotError,
       bridgeCode: null,
     });
@@ -602,7 +548,7 @@ export class DeckyVoxRuntime {
       initialized: true,
       phase: "failed",
       enabled: false,
-      modelDownloading: false,
+      cloudConfigured: false,
       error: message,
       bridgeCode: code,
     });
@@ -654,23 +600,6 @@ function normalizePhase(value: unknown): BackendPhase {
     default:
       return "failed";
   }
-}
-
-function bytesPercent(downloaded: unknown, total: unknown): number | null {
-  if (
-    typeof downloaded !== "number" ||
-    typeof total !== "number" ||
-    !Number.isFinite(downloaded) ||
-    !Number.isFinite(total) ||
-    total <= 0
-  ) {
-    return null;
-  }
-  return clampPercent((downloaded / total) * 100);
-}
-
-function clampPercent(value: number): number {
-  return Math.min(100, Math.max(0, value));
 }
 
 function errorMessage(error: unknown): string {

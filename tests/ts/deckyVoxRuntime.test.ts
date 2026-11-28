@@ -7,7 +7,7 @@ import type {
   CoreEvent,
   CoreSnapshot,
 } from "../../src/api/backend.ts";
-import { parseSnapshotResult } from "../../src/api/protocol.ts";
+import { PROTOCOL_VERSION, parseSnapshotResult } from "../../src/api/protocol.ts";
 import { DEFAULT_SETTINGS } from "../../src/domain/settings.ts";
 import type { ControllerButtonEvent } from "../../src/domain/pttMachine.ts";
 import { DeckyVoxRuntime } from "../../src/runtime/deckyVoxRuntime.ts";
@@ -22,13 +22,13 @@ function snapshot(
   overrides: Partial<CoreSnapshot> = {},
 ): CoreSnapshot {
   return {
-    protocol_version: 1,
+    protocol_version: PROTOCOL_VERSION,
     instance_id: INSTANCE_ID,
     seq: 0,
     settings: { ...DEFAULT_SETTINGS },
     phase,
     enabled,
-    model_installed: true,
+    cloud_configured: true,
     engine_backend: "fake",
     error: null,
     ...overrides,
@@ -54,7 +54,7 @@ class FakeBackend implements BackendClient {
       this.helloFailures -= 1;
       throw new Error("backend is still starting");
     }
-    return { protocol_version: 1, instance_id: INSTANCE_ID };
+    return { protocol_version: PROTOCOL_VERSION, instance_id: INSTANCE_ID };
   }
 
   async getSnapshot() {
@@ -89,10 +89,6 @@ class FakeBackend implements BackendClient {
     this.calls.push(`cancel_session:${sessionId}`);
     return snapshot("ready", true, { settings: this.settings });
   }
-
-  async installModel(_model: string) {}
-
-  async cancelModel() {}
 
   onCoreEvent(listener: (event: CoreEvent) => void) {
     this.coreListener = listener;
@@ -155,6 +151,7 @@ function createOutputTracker(delay?: Delay): OutputTracker {
 interface RuntimeHarness {
   runtime: DeckyVoxRuntime;
   press(event: ControllerButtonEvent): void;
+  setControllerReady(ready: boolean): void;
   controllerDisposeCalls(): number;
 }
 
@@ -165,9 +162,11 @@ function createRuntime(
 ): RuntimeHarness {
   let handler: ((event: ControllerButtonEvent) => void) | null = null;
   let disposeCalls = 0;
+  let status: ((ready: boolean, error: string | null) => void) | null = null;
   const runtime = new DeckyVoxRuntime(backend, output, {
-    registerController: (registeredHandler) => {
+    registerController: (registeredHandler, onReady) => {
       handler = registeredHandler;
+      status = onReady;
       return {
         ready: true,
         error: null,
@@ -181,6 +180,7 @@ function createRuntime(
   runtime.start();
   return {
     runtime,
+    setControllerReady(ready) { status?.(ready, ready ? null : "grips disconnected"); },
     press(event) {
       if (!handler) throw new Error("controller handler was not registered");
       handler(event);
@@ -200,7 +200,7 @@ function outputEvent(
   text = "绝不能输出",
 ): CoreEvent {
   return {
-    v: 1,
+    v: PROTOCOL_VERSION,
     kind: "event",
     instance_id: instanceId,
     seq,
@@ -220,7 +220,7 @@ function snapshotEvent(
   },
 ): CoreEvent {
   return {
-    v: 1,
+    v: PROTOCOL_VERSION,
     kind: "event",
     instance_id: INSTANCE_ID,
     seq,
@@ -235,7 +235,7 @@ function snapshotEvent(
 
 function failedOutputEvent(seq: number, sessionId: number): CoreEvent {
   return {
-    v: 1,
+    v: PROTOCOL_VERSION,
     kind: "event",
     instance_id: INSTANCE_ID,
     seq,
@@ -514,7 +514,7 @@ test("error event followed by Ready cannot revive a pending auto-send", async ()
   const harness = await beginPendingAutoSend(backend, output);
 
   backend.emitCore({
-    v: 1,
+    v: PROTOCOL_VERSION,
     kind: "event",
     instance_id: INSTANCE_ID,
     seq: 2,
@@ -540,7 +540,7 @@ test("malformed snapshot invalidates core and cancels pending auto-send", async 
   const harness = await beginPendingAutoSend(backend, output);
 
   backend.emitCore({
-    v: 1,
+    v: PROTOCOL_VERSION,
     kind: "event",
     instance_id: INSTANCE_ID,
     seq: 2,
@@ -668,4 +668,22 @@ test("dispose continues after throwing controller and unsubscribe cleanup", asyn
   assert.equal(backend.coreRemoveCalls, 1);
   assert.equal(backend.bridgeRemoveCalls, 1);
   assert.equal(output.disposeCalls, 1);
+});
+
+test("losing the deck grip device cancels recording and blocks further button events", async () => {
+  const backend = new FakeBackend();
+  const output = createOutputTracker();
+  const harness = createRuntime(backend, output.coordinator);
+  await waitFor(() => harness.runtime.getState().phase === "ready", "runtime did not initialize");
+  harness.press(r4(true));
+  await waitFor(() => backend.calls.includes("record_start:1"), "session did not start");
+
+  harness.setControllerReady(false);
+  harness.press(r4(false));
+  await waitFor(() => backend.calls.includes("cancel_session:1"), "lost controller did not cancel");
+  backend.emitCore(outputEvent(INSTANCE_ID, 20, 1));
+  assert.deepEqual(output.texts, []);
+  assert.equal(backend.calls.includes("record_stop:1"), false);
+  assert.equal(harness.runtime.getState().controllerReady, false);
+  harness.runtime.dispose();
 });

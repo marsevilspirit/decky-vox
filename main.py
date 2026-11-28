@@ -6,6 +6,7 @@ the Decky frontend.
 """
 
 import asyncio
+from contextlib import suppress
 import itertools
 import json
 import os
@@ -14,20 +15,20 @@ import uuid
 from typing import Any, Dict, Optional
 
 import decky
+from decky_vox_grips import SteamDeckGrips
 
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 MAX_LINE_BYTES = 1024 * 1024
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 10.0
 DEFAULT_CONTROL_TIMEOUT_SECONDS = 15.0
-# Vulkan readiness may consume 30 seconds before a bounded CPU fallback gets
-# its own readiness window. Normal RPCs remain capped at 10 seconds.
 DEFAULT_STARTUP_TIMEOUT_SECONDS = 90.0
 DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 2.5
 DEFAULT_TERMINATE_TIMEOUT_SECONDS = 0.5
 
 CORE_EVENT_NAME = "decky_vox_event"
 BRIDGE_STATUS_EVENT_NAME = "decky_vox_bridge_status"
+CONTROLLER_EVENT_NAME = "decky_vox_controller"
 
 
 class BridgeError(RuntimeError):
@@ -115,7 +116,7 @@ class CoreBridge:
         env = os.environ.copy()
 
         # Decky is packaged with PyInstaller.  Its temporary library path must
-        # not leak into independently-built Rust/voxtype executables.
+        # not leak into independently-built executables.
         original_library_path = env.get("LD_LIBRARY_PATH_ORIG")
         if original_library_path is not None:
             if original_library_path:
@@ -596,9 +597,14 @@ def _decky_directory(primary: str, fallback: str, default: str) -> str:
 
 
 class Plugin:
-    """Decky lifecycle and callable surface; every callable forwards to Rust."""
+    """Decky lifecycle, native back-grip events, and the Rust control bridge."""
 
     async def _main(self) -> None:
+        async def emit_controller(state):
+            await decky.emit(CONTROLLER_EVENT_NAME, state)
+
+        self._grips = SteamDeckGrips(emit_controller)
+        self._grip_task = asyncio.create_task(self._grips.run())
         plugin_dir = _decky_directory(
             "DECKY_PLUGIN_DIR", "DECKY_CURRENT_PLUGIN_DIR", os.path.dirname(__file__)
         )
@@ -643,6 +649,10 @@ class Plugin:
             "hello", {"protocol_version": PROTOCOL_VERSION}
         )
 
+    async def get_controller_ready(self) -> bool:
+        grips = getattr(self, "_grips", None)
+        return grips is not None and grips.ready
+
     async def get_snapshot(self) -> Any:
         return await self._core().call("get_snapshot", {})
 
@@ -667,7 +677,6 @@ class Plugin:
         return await bridge.call(
             "record_start",
             {"session_id": session_id},
-            # Each session cold-starts the model, including bounded GPU fallback.
             timeout=bridge.startup_timeout,
         )
 
@@ -686,19 +695,18 @@ class Plugin:
             timeout=bridge.startup_timeout,
         )
 
-    async def install_model(self, model: str) -> Any:
-        return await self._core().call("install_model", {"model": model})
-
-    async def cancel_model(self) -> Any:
-        return await self._core().call("cancel_model", {})
-
     async def _unload(self) -> None:
+        grips = getattr(self, "_grip_task", None)
+        if grips is not None:
+            grips.cancel()
+            with suppress(asyncio.CancelledError):
+                await grips
         bridge = getattr(self, "_bridge", None)
         if bridge is not None:
             await bridge.close()
 
     async def _uninstall(self) -> None:
-        # Models/settings are intentionally not deleted by this thin bridge.
+        # Decky owns the settings directory.
         return None
 
     async def _migration(self) -> None:

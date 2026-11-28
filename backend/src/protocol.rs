@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Write};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn parses_valid_request() {
         let request =
-            parse_request(br#"{"v":1,"kind":"request","id":7,"method":"hello","params":{}}"#)
+            parse_request(br#"{"v":2,"kind":"request","id":7,"method":"hello","params":{}}"#)
                 .unwrap();
         assert_eq!(request.id, 7);
         assert_eq!(request.method, "hello");
@@ -141,8 +141,8 @@ mod tests {
     fn rejects_malformed_and_version_mismatch() {
         assert!(matches!(parse_request(b"{"), Err(ParseError::Malformed(_))));
         assert_eq!(
-            parse_request(br#"{"v":2,"kind":"request","id":1,"method":"hello"}"#).unwrap_err(),
-            ParseError::VersionMismatch(2)
+            parse_request(br#"{"v":1,"kind":"request","id":1,"method":"hello"}"#).unwrap_err(),
+            ParseError::VersionMismatch(1)
         );
     }
 

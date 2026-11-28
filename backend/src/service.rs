@@ -1,11 +1,8 @@
 use crate::engine::{Engine, EngineEvent};
-use crate::model::{self, ModelError, ModelEvent};
 use crate::protocol::{ErrorBody, Event, PROTOCOL_VERSION};
 use crate::settings::{Settings, SettingsStore};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::path::PathBuf;
-use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,22 +23,15 @@ pub struct Snapshot {
     pub settings: Settings,
     pub phase: BackendPhase,
     pub enabled: bool,
-    pub model_installed: bool,
+    pub cloud_configured: bool,
     pub engine_backend: Option<String>,
     pub error: Option<ErrorBody>,
-}
-
-#[derive(Debug)]
-pub enum Effect {
-    InstallModel { model: String },
-    CancelModel,
 }
 
 #[derive(Debug)]
 pub struct CommandResult {
     pub value: Value,
     pub events: Vec<Event>,
-    pub effects: Vec<Effect>,
     pub shutdown: bool,
 }
 
@@ -50,7 +40,6 @@ impl CommandResult {
         Self {
             value,
             events: Vec::new(),
-            effects: Vec::new(),
             shutdown: false,
         }
     }
@@ -82,8 +71,6 @@ struct Session {
     stop_requested: bool,
 }
 
-type ModelChecker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
-
 pub struct Service<E: Engine> {
     engine: E,
     store: SettingsStore,
@@ -97,27 +84,15 @@ pub struct Service<E: Engine> {
     error: Option<ErrorBody>,
     session: Option<Session>,
     last_finished_session: Option<u64>,
-    model_installing: Option<String>,
-    model_checker: ModelChecker,
-    model_installed: bool,
+    cloud_configured: bool,
 }
 
 impl<E: Engine> Service<E> {
     pub fn new(
         engine: E,
         store: SettingsStore,
-        settings_dir: PathBuf,
         instance_id: String,
-    ) -> Result<Self, CoreError> {
-        let checker = Arc::new(move |name: &str| model::is_installed(&settings_dir, name));
-        Self::with_model_checker(engine, store, instance_id, checker)
-    }
-
-    pub fn with_model_checker(
-        engine: E,
-        store: SettingsStore,
-        instance_id: String,
-        model_checker: ModelChecker,
+        cloud_configured: bool,
     ) -> Result<Self, CoreError> {
         let settings = store
             .load()
@@ -136,23 +111,17 @@ impl<E: Engine> Service<E> {
             error: None,
             session: None,
             last_finished_session: None,
-            model_installing: None,
-            model_checker,
-            // Full SHA-256 verification can be expensive for medium. It is
-            // deliberately deferred until after the hello response.
-            model_installed: false,
+            cloud_configured,
         };
         Ok(service)
     }
 
-    /// Called only after the protocol hello response has been flushed. Model
-    /// loading must never delay or prevent the bridge/core version handshake.
+    /// Called after the protocol hello response has been flushed.
     pub fn activate_auto_start(&mut self) -> Vec<Event> {
         if !self.auto_start_pending {
             return Vec::new();
         }
         self.auto_start_pending = false;
-        self.refresh_model_installed();
         self.arm_backend();
         vec![self.snapshot_event()]
     }
@@ -163,9 +132,8 @@ impl<E: Engine> Service<E> {
                 "protocol_version": PROTOCOL_VERSION,
                 "instance_id": self.instance_id,
                 "capabilities": [
-                    "settings_v1",
-                    "voxtype_engine",
-                    "model_install",
+                    "settings_v2",
+                    "cloud_transcription",
                     "session_output"
                 ]
             }))),
@@ -175,8 +143,6 @@ impl<E: Engine> Service<E> {
             "record_start" => self.record_start(params),
             "record_stop" => self.record_stop(params),
             "cancel_session" => self.cancel_session(params),
-            "install_model" => self.install_model(params),
-            "cancel_model" => self.cancel_model(),
             "shutdown" => Ok(self.shutdown()),
             _ => Err(CoreError::new(
                 "UNKNOWN_METHOD",
@@ -193,14 +159,14 @@ impl<E: Engine> Service<E> {
             settings: self.settings.clone(),
             phase: self.phase,
             enabled: self.enabled,
-            model_installed: self.model_installed,
+            cloud_configured: self.cloud_configured,
             engine_backend: self.engine_backend.clone(),
             error: self.error.clone(),
         }
     }
 
     pub fn has_background_work(&self) -> bool {
-        self.session.is_some() || self.model_installing.is_some()
+        self.session.is_some()
     }
 
     pub fn error_events(&mut self, error: &CoreError) -> Vec<Event> {
@@ -215,6 +181,19 @@ impl<E: Engine> Service<E> {
 
     pub fn handle_engine_event(&mut self, event: EngineEvent) -> Vec<Event> {
         match event {
+            EngineEvent::Transcribing { session_id } => {
+                if self.phase == BackendPhase::Recording
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.id == session_id)
+                {
+                    self.phase = BackendPhase::Transcribing;
+                    vec![self.snapshot_event()]
+                } else {
+                    Vec::new()
+                }
+            }
             EngineEvent::Transcription {
                 session_id,
                 text,
@@ -226,7 +205,7 @@ impl<E: Engine> Service<E> {
                 let valid_terminal_phase = match self.phase {
                     // max_duration can finish before the controller is released
                     BackendPhase::Recording => !session.stop_requested && !stop_requested,
-                    BackendPhase::Transcribing => session.stop_requested || stop_requested,
+                    BackendPhase::Transcribing => true,
                     _ => false,
                 };
                 if session.id != session_id || !valid_terminal_phase {
@@ -279,9 +258,10 @@ impl<E: Engine> Service<E> {
                         }),
                     )
                 });
-                self.engine.disable();
-                self.engine_backend = None;
-                self.phase = BackendPhase::Failed;
+                self.finish_session();
+                if !code.starts_with("CLOUD_") {
+                    self.phase = BackendPhase::Failed;
+                }
                 self.error = Some(ErrorBody::new(&code, &message));
                 let mut events = Vec::new();
                 if let Some(output) = output {
@@ -294,134 +274,17 @@ impl<E: Engine> Service<E> {
         }
     }
 
-    pub fn handle_model_event(&mut self, event: ModelEvent) -> Vec<Event> {
-        match event {
-            ModelEvent::Progress {
-                model,
-                downloaded_bytes,
-                total_bytes,
-            } => {
-                if self.model_installing.as_deref() != Some(&model) {
-                    return Vec::new();
-                }
-                let percent = if total_bytes == 0 {
-                    0
-                } else {
-                    ((downloaded_bytes as u128 * 100) / total_bytes as u128).min(100) as u64
-                };
-                vec![self.event(
-                    "model_progress",
-                    json!({
-                        "model": model,
-                        "status": "downloading",
-                        "downloaded_bytes": downloaded_bytes,
-                        "total_bytes": total_bytes,
-                        "percent": percent
-                    }),
-                )]
-            }
-            ModelEvent::Finished { model, result } => {
-                if self.model_installing.as_deref() != Some(&model) {
-                    return Vec::new();
-                }
-                self.model_installing = None;
-                match result {
-                    Ok(path) => {
-                        self.error = None;
-                        if model == self.settings.model {
-                            self.model_installed = true;
-                        }
-                        if self.enabled && model == self.settings.model && self.session.is_none() {
-                            self.arm_backend();
-                        }
-                        let size = model::spec(&model).map(|spec| spec.size).unwrap_or(0);
-                        vec![
-                            self.event(
-                                "model_progress",
-                                json!({
-                                    "model": model,
-                                    "status": "completed",
-                                    "path": path,
-                                    "downloaded_bytes": size,
-                                    "total_bytes": size,
-                                    "percent": 100
-                                }),
-                            ),
-                            self.snapshot_event(),
-                        ]
-                    }
-                    Err(ModelError::Cancelled) => {
-                        self.phase = if self.enabled {
-                            BackendPhase::SetupRequired
-                        } else {
-                            BackendPhase::Stopped
-                        };
-                        let size = model::spec(&model).map(|spec| spec.size).unwrap_or(0);
-                        vec![
-                            self.event(
-                                "model_progress",
-                                json!({
-                                    "model": model,
-                                    "status": "cancelled",
-                                    "downloaded_bytes": 0,
-                                    "total_bytes": size,
-                                    "percent": 0
-                                }),
-                            ),
-                            self.snapshot_event(),
-                        ]
-                    }
-                    Err(error) => {
-                        self.phase = BackendPhase::Failed;
-                        self.error = Some(ErrorBody::new(error.code(), error.to_string()));
-                        let size = model::spec(&model).map(|spec| spec.size).unwrap_or(0);
-                        vec![
-                            self.event(
-                                "model_progress",
-                                json!({
-                                    "model": model,
-                                    "status": "failed",
-                                    "downloaded_bytes": 0,
-                                    "total_bytes": size,
-                                    "percent": 0
-                                }),
-                            ),
-                            self.event(
-                                "error",
-                                json!({"code": error.code(), "message": error.to_string()}),
-                            ),
-                            self.snapshot_event(),
-                        ]
-                    }
-                }
-            }
-        }
-    }
-
     fn update_settings(&mut self, params: Value) -> Result<CommandResult, CoreError> {
         let patch = params
             .get("settings")
             .filter(|value| value.is_object())
             .ok_or_else(|| CoreError::new("INVALID_SETTINGS", "settings must be an object"))?;
-        let old = self.settings.clone();
         let updated = self.settings.apply_patch(patch);
         self.store
             .save(&updated)
             .map_err(|error| CoreError::new("SETTINGS_IO_FAILED", error.to_string()))?;
         self.settings = updated;
-        if old.model != self.settings.model {
-            if self.session.is_some() {
-                // Do not hash a multi-hundred-MiB model while recording.
-                self.model_installed = false;
-            } else {
-                self.refresh_model_installed();
-            }
-        }
         self.error = None;
-
-        if engine_settings_changed(&old, &self.settings) && self.session.is_none() {
-            self.finish_session();
-        }
 
         let mut result = CommandResult::value(to_value(self.snapshot())?);
         result.events.push(self.snapshot_event());
@@ -435,7 +298,6 @@ impl<E: Engine> Service<E> {
             .ok_or_else(|| CoreError::new("INVALID_SETTINGS", "enabled must be a boolean"))?;
         self.auto_start_pending = false;
         if enabled && (!self.enabled || self.phase == BackendPhase::Failed) {
-            self.refresh_model_installed();
             self.arm_backend();
         } else if !enabled && self.enabled {
             self.enabled = false;
@@ -468,8 +330,11 @@ impl<E: Engine> Service<E> {
         {
             return Err(CoreError::new("BUSY", "another session is active"));
         }
-        if self.model_installing.is_some() {
-            return Err(CoreError::new("BUSY", "a model is downloading"));
+        if self.enabled && !self.cloud_configured {
+            return Err(CoreError::new(
+                "CLOUD_NOT_CONFIGURED",
+                "Configure the cloud transcription API before recording",
+            ));
         }
         if !self.enabled || self.phase != BackendPhase::Ready {
             return Err(CoreError::new("NOT_READY", "backend is not ready"));
@@ -551,55 +416,6 @@ impl<E: Engine> Service<E> {
         Ok(result)
     }
 
-    fn install_model(&mut self, params: Value) -> Result<CommandResult, CoreError> {
-        let model = params
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or(&self.settings.model);
-        model::spec(model).map_err(|error| CoreError::new(error.code(), error.to_string()))?;
-        if let Some(active) = &self.model_installing {
-            if active == model {
-                return Ok(CommandResult::value(to_value(self.snapshot())?));
-            }
-            return Err(CoreError::new("BUSY", "another model is downloading"));
-        }
-        if self.session.is_some() {
-            return Err(CoreError::new(
-                "BUSY",
-                "cannot install a model during recording",
-            ));
-        }
-        self.model_installing = Some(model.to_string());
-        let size = model::spec(model)
-            .map(|spec| spec.size)
-            .expect("model was validated above");
-        let mut result = CommandResult::value(json!({"accepted": true, "model": model}));
-        result.effects.push(Effect::InstallModel {
-            model: model.to_string(),
-        });
-        result.events.push(self.event(
-            "model_progress",
-            json!({
-                "model": model,
-                "status": "starting",
-                "downloaded_bytes": 0,
-                "total_bytes": size,
-                "percent": 0
-            }),
-        ));
-        Ok(result)
-    }
-
-    fn cancel_model(&mut self) -> Result<CommandResult, CoreError> {
-        let mut result = CommandResult::value(json!({
-            "accepted": self.model_installing.is_some()
-        }));
-        if self.model_installing.is_some() {
-            result.effects.push(Effect::CancelModel);
-        }
-        Ok(result)
-    }
-
     fn shutdown(&mut self) -> CommandResult {
         self.enabled = false;
         if let Some(session) = self.session.take() {
@@ -616,7 +432,7 @@ impl<E: Engine> Service<E> {
     fn arm_backend(&mut self) {
         self.enabled = true;
         self.error = None;
-        self.phase = if self.model_installed {
+        self.phase = if self.cloud_configured {
             BackendPhase::Ready
         } else {
             BackendPhase::SetupRequired
@@ -635,20 +451,13 @@ impl<E: Engine> Service<E> {
         self.engine.disable();
         self.engine_backend = None;
         self.error = None;
-        if self.enabled && !self.model_installed {
-            self.refresh_model_installed();
-        }
         self.phase = if !self.enabled {
             BackendPhase::Stopped
-        } else if !self.model_installed {
+        } else if !self.cloud_configured {
             BackendPhase::SetupRequired
         } else {
             BackendPhase::Ready
         };
-    }
-
-    fn refresh_model_installed(&mut self) {
-        self.model_installed = (self.model_checker)(&self.settings.model);
     }
 
     fn snapshot_event(&mut self) -> Event {
@@ -690,12 +499,6 @@ fn required_session_id(params: &Value) -> Result<u64, CoreError> {
         .ok_or_else(|| CoreError::new("INVALID_REQUEST", "session_id must be an unsigned integer"))
 }
 
-fn engine_settings_changed(old: &Settings, updated: &Settings) -> bool {
-    old.model != updated.model
-        || old.language != updated.language
-        || old.gpu_enabled != updated.gpu_enabled
-}
-
 fn to_value<T: Serialize>(value: T) -> Result<Value, CoreError> {
     serde_json::to_value(value).map_err(|error| CoreError::new("INTERNAL_ERROR", error.to_string()))
 }
@@ -711,7 +514,7 @@ mod tests {
     struct FakeState {
         enabled: usize,
         disabled: usize,
-        enabled_settings: Vec<(String, String, bool)>,
+        enabled_settings: Vec<String>,
         starts: Vec<u64>,
         stops: Vec<u64>,
         fail_enable: bool,
@@ -724,13 +527,9 @@ mod tests {
         fn enable(&mut self, settings: &Settings) -> Result<String, EngineError> {
             let mut state = self.0.lock().unwrap();
             state.enabled += 1;
-            state.enabled_settings.push((
-                settings.model.clone(),
-                settings.language.clone(),
-                settings.gpu_enabled,
-            ));
+            state.enabled_settings.push(settings.language.clone());
             if state.fail_enable {
-                return Err(EngineError::Start("model failed to load".to_string()));
+                return Err(EngineError::CloudNotConfigured);
             }
             Ok("fake".to_string())
         }
@@ -762,11 +561,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let state = Arc::new(Mutex::new(FakeState::default()));
         let engine = FakeEngine(state.clone());
-        let service = Service::with_model_checker(
+        let service = Service::new(
             engine,
             SettingsStore::new(directory.path()),
             "test-instance".to_string(),
-            Arc::new(|_| true),
+            true,
         )
         .unwrap();
         (service, state, directory)
@@ -797,8 +596,8 @@ mod tests {
     }
 
     #[test]
-    fn engines_live_only_during_sessions_and_background_work_tracks_downloads() {
-        let (mut service, state, directory) = service();
+    fn engines_live_only_during_recording_and_transcription() {
+        let (mut service, state, _directory) = service();
         service
             .handle("set_enabled", json!({"enabled": false}))
             .unwrap();
@@ -808,24 +607,6 @@ mod tests {
         service
             .handle("update_settings", json!({"settings": {"language": "zh"}}))
             .unwrap();
-        service
-            .handle("install_model", json!({"model": "small"}))
-            .unwrap();
-        assert!(service.has_background_work());
-        assert_eq!(
-            service
-                .handle("record_start", json!({"session_id": 1}))
-                .unwrap_err()
-                .code,
-            "BUSY"
-        );
-        assert_eq!(state.lock().unwrap().enabled, 0);
-        service.handle("cancel_model", json!({})).unwrap();
-        assert!(service.has_background_work());
-        service.handle_model_event(ModelEvent::Finished {
-            model: "small".to_string(),
-            result: Ok(directory.path().join("model.bin")),
-        });
         assert!(!service.has_background_work());
         assert_eq!(state.lock().unwrap().enabled, 0);
         assert!(service.snapshot().engine_backend.is_none());
@@ -1032,78 +813,42 @@ mod tests {
     }
 
     #[test]
-    fn engine_settings_changed_during_session_are_loaded_on_next_recording() {
-        for (patch, model, language) in [
-            (json!({"model": "base"}), "base", "auto"),
-            (json!({"language": "zh"}), "small", "zh"),
-        ] {
+    fn language_change_during_recording_applies_to_the_next_session() {
+        for cancel in [false, true] {
             let (mut service, state, _directory) = service();
             service
                 .handle("record_start", json!({"session_id": 30}))
                 .unwrap();
             let disables_before = state.lock().unwrap().disabled;
             service
-                .handle("update_settings", json!({"settings": patch}))
+                .handle("update_settings", json!({"settings": {"language": "zh"}}))
                 .unwrap();
             assert_eq!(service.snapshot().phase, BackendPhase::Recording);
             assert_eq!(state.lock().unwrap().disabled, disables_before);
 
-            service
-                .handle("record_stop", json!({"session_id": 30}))
-                .unwrap();
-            let events = service.handle_engine_event(EngineEvent::Transcription {
-                session_id: 30,
-                text: "完成".to_string(),
-                stop_requested: true,
-            });
-            assert!(events.iter().any(|event| event.name == "output"));
+            if cancel {
+                service
+                    .handle("cancel_session", json!({"session_id": 30}))
+                    .unwrap();
+            } else {
+                service
+                    .handle("record_stop", json!({"session_id": 30}))
+                    .unwrap();
+                let events = service.handle_engine_event(EngineEvent::Transcription {
+                    session_id: 30,
+                    text: "完成".to_string(),
+                    stop_requested: true,
+                });
+                assert!(events.iter().any(|event| event.name == "output"));
+            }
             assert_eq!(service.snapshot().phase, BackendPhase::Ready);
             assert!(service.snapshot().engine_backend.is_none());
-            assert_eq!(state.lock().unwrap().enabled, 1);
             service
                 .handle("record_start", json!({"session_id": 35}))
                 .unwrap();
             let state = state.lock().unwrap();
             assert!(state.disabled > disables_before);
-            assert_eq!(
-                state.enabled_settings.last(),
-                Some(&(model.to_string(), language.to_string(), true))
-            );
-        }
-    }
-
-    #[test]
-    fn cancelling_after_engine_settings_change_loads_them_on_next_recording() {
-        for (patch, language, gpu_enabled) in [
-            (json!({"gpu_enabled": false}), "auto", false),
-            (json!({"language": "zh"}), "zh", true),
-        ] {
-            let (mut service, state, _directory) = service();
-            service
-                .handle("record_start", json!({"session_id": 31}))
-                .unwrap();
-            let disables_before = state.lock().unwrap().disabled;
-            service
-                .handle("update_settings", json!({"settings": patch}))
-                .unwrap();
-            assert_eq!(service.snapshot().phase, BackendPhase::Recording);
-
-            service
-                .handle("cancel_session", json!({"session_id": 31}))
-                .unwrap();
-
-            assert_eq!(service.snapshot().phase, BackendPhase::Ready);
-            assert!(service.snapshot().engine_backend.is_none());
-            assert_eq!(state.lock().unwrap().enabled, 1);
-            service
-                .handle("record_start", json!({"session_id": 35}))
-                .unwrap();
-            let state = state.lock().unwrap();
-            assert!(state.disabled > disables_before);
-            assert_eq!(
-                state.enabled_settings.last(),
-                Some(&("small".to_string(), language.to_string(), gpu_enabled))
-            );
+            assert_eq!(state.enabled_settings, ["auto", "zh"]);
         }
     }
 
@@ -1127,11 +872,8 @@ mod tests {
             .handle("record_start", json!({"session_id": 35}))
             .unwrap();
         let state = state.lock().unwrap();
-        assert!(state.disabled > disables_before);
-        assert_eq!(
-            state.enabled_settings.last(),
-            Some(&("small".to_string(), "zh".to_string(), true))
-        );
+        assert_eq!(state.disabled, disables_before);
+        assert_eq!(state.enabled_settings, ["zh"]);
     }
 
     #[test]
@@ -1140,6 +882,9 @@ mod tests {
         service
             .handle("record_start", json!({"session_id": 32}))
             .unwrap();
+
+        service.handle_engine_event(EngineEvent::Transcribing { session_id: 32 });
+        assert_eq!(service.snapshot().phase, BackendPhase::Transcribing);
 
         let events = service.handle_engine_event(EngineEvent::Transcription {
             session_id: 32,
@@ -1156,19 +901,28 @@ mod tests {
     }
 
     #[test]
-    fn failed_model_install_emits_terminal_progress_before_error() {
-        let (mut service, _state, _directory) = service();
+    fn cloud_failure_reports_an_error_without_output_and_allows_retry() {
+        let (mut service, state, _directory) = service();
         service
-            .handle("install_model", json!({"model": "base"}))
+            .handle("record_start", json!({"session_id": 41}))
             .unwrap();
-        let events = service.handle_model_event(ModelEvent::Finished {
-            model: "base".to_string(),
-            result: Err(ModelError::Download("network unavailable".to_string())),
+        service
+            .handle("record_stop", json!({"session_id": 41}))
+            .unwrap();
+        let events = service.handle_engine_event(EngineEvent::Failure {
+            session_id: Some(41),
+            code: "CLOUD_AUTH_FAILED".into(),
+            message: "Cloud transcription returned HTTP 401".into(),
         });
-        assert_eq!(events[0].name, "model_progress");
-        assert_eq!(events[0].payload["status"], "failed");
-        assert_eq!(events[0].payload["percent"], 0);
-        assert_eq!(events[1].name, "error");
-        assert_eq!(events[2].name, "snapshot");
+        assert_eq!(events[0].name, "output");
+        assert_eq!(events[0].payload["ok"], false);
+        assert_eq!(events[0].payload["text"], "");
+        assert_eq!(events[0].payload["error_code"], "CLOUD_AUTH_FAILED");
+        assert_eq!(service.snapshot().phase, BackendPhase::Ready);
+        service
+            .handle("record_start", json!({"session_id": 42}))
+            .unwrap();
+        assert_eq!(state.lock().unwrap().enabled, 2);
+        assert!(service.snapshot().error.is_none());
     }
 }

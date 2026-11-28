@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import stat
 import struct
@@ -17,9 +16,8 @@ TOP_LEVEL = "decky-vox"
 REQUIRED_FILES = {
     "dist/index.js",
     "bin/decky-vox-core",
-    "bin/voxtype",
-    "bin/voxtype-vulkan",
     "main.py",
+    "py_modules/decky_vox_grips.py",
     "package.json",
     "plugin.json",
     "README.md",
@@ -27,17 +25,14 @@ REQUIRED_FILES = {
     "THIRD_PARTY_NOTICES.md",
     "licenses/decky-plugin-template-BSD-3-Clause.txt",
     "licenses/decky-voxtype-BSD-3-Clause.txt",
-    "licenses/voxtype-MIT.txt",
-    "licenses/whisper.cpp-MIT.txt",
 }
-EXECUTABLES = {
-    "bin/decky-vox-core",
-    "bin/voxtype",
-    "bin/voxtype-vulkan",
-}
+CORE = "bin/decky-vox-core"
 BANNED_PARTS = {
     "__pycache__",
     ".pnpm-store",
+    ".env",
+    "cloud.json",
+    "settings.json",
     "node_modules",
     "target",
     "tests",
@@ -108,8 +103,12 @@ def validate(path: Path) -> List[str]:
 
         for name in files:
             parts = PurePosixPath(name).parts
-            if BANNED_PARTS.intersection(parts) or name.endswith((".part", ".wav")):
-                raise ZipValidationError(f"development or temporary artifact included: {name}")
+            if BANNED_PARTS.intersection(parts) or name.endswith(
+                (".part", ".wav", ".onnx", ".gguf", ".safetensors")
+            ) or parts[-1].startswith("ggml-"):
+                raise ZipValidationError(f"local model, private config, or temporary file included: {name}")
+            if name.startswith("bin/") and name != CORE:
+                raise ZipValidationError(f"unexpected binary: {name}")
 
         package = json.loads(archive.read(files["package.json"]))
         plugin = json.loads(archive.read(files["plugin.json"]))
@@ -118,30 +117,15 @@ def validate(path: Path) -> List[str]:
         if plugin.get("name") != "Decky Vox" or plugin.get("flags") != []:
             raise ZipValidationError("plugin.json identity or release flags are incorrect")
 
-        declared = package.get("remote_binary")
-        if not package.get("remote_binary_bundling") or not isinstance(declared, list):
-            raise ZipValidationError("remote binary bundling is not declared")
-        declared_by_name = {item.get("name"): item for item in declared}
-        if set(declared_by_name) != {"voxtype", "voxtype-vulkan"}:
+        if package.get("remote_binary_bundling") or package.get("remote_binary"):
             raise ZipValidationError("unexpected remote binary declarations")
 
-        for relative in sorted(EXECUTABLES):
-            info = files[relative]
-            data = archive.read(info)
-            _check_executable(info, relative)
-            _check_elf_x86_64(data, relative)
-            binary_name = PurePosixPath(relative).name
-            if binary_name in declared_by_name:
-                expected = declared_by_name[binary_name].get("sha256hash")
-                actual = hashlib.sha256(data).hexdigest()
-                if actual != expected:
-                    raise ZipValidationError(
-                        f"{binary_name} SHA-256 mismatch: expected {expected}, got {actual}"
-                    )
+        info = files[CORE]
+        _check_executable(info, CORE)
+        _check_elf_x86_64(archive.read(info), CORE)
 
         messages.append(f"validated {len(files)} packaged files")
-        messages.append("verified executable ELF64 x86-64 core and voxtype binaries")
-        messages.append("verified remote binary declarations and SHA-256 digests")
+        messages.append("verified executable ELF64 x86-64 core")
     return messages
 
 

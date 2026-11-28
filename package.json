@@ -1,7 +1,7 @@
 {
   "name": "decky-vox",
-  "version": "0.1.0",
-  "description": "Offline push-to-talk voice typing for Steam Deck with native text input and optional auto-send.",
+  "version": "0.2.1",
+  "description": "Cloud push-to-talk voice typing for Steam Deck with native text input and optional auto-send.",
   "type": "module",
   "packageManager": "pnpm@9.15.9",
   "scripts": {
@@ -23,8 +23,7 @@
     "decky-loader",
     "steam-deck",
     "voice-typing",
-    "offline-speech-recognition",
-    "whisper"
+    "speech-to-text"
   ],
   "author": "marsevilspirit",
   "license": "BSD-3-Clause",
@@ -35,19 +34,6 @@
   "engines": {
     "node": ">=18"
   },
-  "remote_binary_bundling": true,
-  "remote_binary": [
-    {
-      "name": "voxtype",
-      "url": "https://github.com/peteonrails/voxtype/releases/download/v0.6.5/voxtype-0.6.5-linux-x86_64-avx2",
-      "sha256hash": "dbc41315b92b2cec838a80b0afd1bbee6b920acb17be051c48383d93678ff824"
-    },
-    {
-      "name": "voxtype-vulkan",
-      "url": "https://github.com/peteonrails/voxtype/releases/download/v0.6.5/voxtype-0.6.5-linux-x86_64-vulkan",
-      "sha256hash": "bedc2905e2924758fdea1acf458a9e8e1936878c6e3fc26a540f4464fec8a1a6"
-    }
-  ],
   "devDependencies": {
     "@decky/rollup": "^1.0.2",
     "@decky/ui": "^4.11.0",

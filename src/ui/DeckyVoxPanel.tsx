@@ -10,14 +10,12 @@ import { Fragment, useEffect, useState } from "react";
 import {
   CONTROLLER_BUTTONS,
   LANGUAGE_OPTIONS,
-  MODEL_OPTIONS,
   OUTPUT_MODES,
   PTT_MODES,
 } from "../domain/settings";
 import type {
   ControllerButton,
   Language,
-  ModelName,
   OutputMode,
   PttMode,
 } from "../domain/settings";
@@ -27,13 +25,6 @@ import type { DeckyVoxRuntime, RuntimeState } from "../runtime/deckyVoxRuntime";
 interface DeckyVoxPanelProps {
   runtime: DeckyVoxRuntime;
 }
-
-const MODEL_LABELS: Record<ModelName, string> = {
-  tiny: "Tiny (multilingual)",
-  base: "Base (multilingual)",
-  small: "Small (multilingual, recommended)",
-  medium: "Medium (multilingual)",
-};
 
 const LANGUAGE_LABELS: Record<Language, string> = {
   auto: "Auto detect",
@@ -126,7 +117,7 @@ export function DeckyVoxPanel({ runtime }: DeckyVoxPanelProps) {
               }}
             />
             <span>{visibleStatus}</span>
-            {state.engineBackend && <span style={{ opacity: 0.7 }}>({state.engineBackend})</span>}
+            {state.cloudConfigured && <span style={{ opacity: 0.7 }}>Cloud transcription</span>}
           </div>
         </PanelSectionRow>
         <PanelSectionRow>
@@ -159,33 +150,12 @@ export function DeckyVoxPanel({ runtime }: DeckyVoxPanelProps) {
         )}
       </PanelSection>
 
-      {!state.modelInstalled && (
-        <PanelSection title="Setup required">
+      {state.initialized && !state.cloudConfigured && !state.bridgeCode && (
+        <PanelSection title="Cloud transcription">
           <PanelSectionRow>
             <div style={{ color: "#ffc107", fontSize: "13px", lineHeight: 1.4 }}>
-              首次使用需主动下载 {MODEL_LABELS[state.settings.model]} 模型。下载完成后，日常转写完全在本地运行。
+              请在 Decky Vox 设置目录配置 cloud.json，再重新加载插件。
             </div>
-          </PanelSectionRow>
-          {state.modelDownloading && (
-            <PanelSectionRow>
-              <div style={{ fontSize: "13px" }}>
-                Downloading model
-                {state.modelProgressPercent === null
-                  ? "…"
-                  : `: ${state.modelProgressPercent.toFixed(0)}%`}
-              </div>
-            </PanelSectionRow>
-          )}
-          <PanelSectionRow>
-            {state.modelDownloading ? (
-              <ButtonItem layout="below" onClick={() => run(runtime.cancelModelInstall())}>
-                Cancel model download
-              </ButtonItem>
-            ) : (
-              <ButtonItem layout="below" onClick={() => run(runtime.installModel())}>
-                Download {state.settings.model} model
-              </ButtonItem>
-            )}
           </PanelSectionRow>
         </PanelSection>
       )}
@@ -202,20 +172,6 @@ export function DeckyVoxPanel({ runtime }: DeckyVoxPanelProps) {
         <PanelSection title="Settings">
           <PanelSectionRow>
             <DropdownItem
-              label="Model"
-              description="Multilingual Whisper model used for local transcription."
-              rgOptions={MODEL_OPTIONS.map((model) => ({
-                data: model,
-                label: MODEL_LABELS[model],
-              }))}
-              selectedOption={state.settings.model}
-              onChange={(option) =>
-                run(runtime.updateSettings({ model: option.data as ModelName }))
-              }
-            />
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <DropdownItem
               label="Language"
               description="Use Chinese for primarily Mandarin speech; use Auto detect for mixed languages."
               rgOptions={LANGUAGE_OPTIONS.map((language) => ({
@@ -226,14 +182,6 @@ export function DeckyVoxPanel({ runtime }: DeckyVoxPanelProps) {
               onChange={(option) =>
                 run(runtime.updateSettings({ language: option.data as Language }))
               }
-            />
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <ToggleField
-              label="Vulkan GPU acceleration"
-              description="Recommended. The backend may report a CPU fallback if Vulkan cannot start."
-              checked={state.settings.gpu_enabled}
-              onChange={(gpu_enabled) => run(runtime.updateSettings({ gpu_enabled }))}
             />
           </PanelSectionRow>
           <PanelSectionRow>

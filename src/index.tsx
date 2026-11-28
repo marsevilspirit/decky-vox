@@ -2,7 +2,7 @@ import { definePlugin } from "@decky/api";
 import { staticClasses } from "@decky/ui";
 import { FaMicrophone } from "react-icons/fa";
 
-import { createBackendClient } from "./api/backend";
+import { createBackendClient, registerDeckGripInput } from "./api/backend";
 import { createSteamTextInput } from "./runtime/controllerInput";
 import { DeckyVoxRuntime } from "./runtime/deckyVoxRuntime";
 import {
@@ -16,7 +16,9 @@ export default definePlugin(() => {
     createSteamTextInput(),
     createBrowserClipboardWriter(),
   );
-  const runtime = new DeckyVoxRuntime(createBackendClient(), output);
+  const runtime = new DeckyVoxRuntime(createBackendClient(), output, {
+    registerController: registerDeckGripInput,
+  });
 
   // Runtime ownership is plugin-wide, so controller and output listeners keep
   // working while the quick-access panel's React tree is closed. This lifecycle

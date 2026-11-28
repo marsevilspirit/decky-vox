@@ -4,11 +4,10 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
 pub const MIN_SEND_DELAY_MS: u64 = 100;
 pub const MAX_SEND_DELAY_MS: u64 = 5000;
 
-const MODELS: &[&str] = &["tiny", "base", "small", "medium"];
 const LANGUAGES: &[&str] = &["auto", "zh"];
 const PTT_MODES: &[&str] = &["hold", "toggle"];
 const OUTPUT_MODES: &[&str] = &["steam_input", "steam_input_send", "clipboard"];
@@ -19,9 +18,7 @@ const CONTROLLER_BUTTONS: &[&str] = &["R4", "L4", "R5", "L5"];
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub schema_version: u32,
-    pub model: String,
     pub language: String,
-    pub gpu_enabled: bool,
     pub ptt_mode: String,
     pub controller_primary: String,
     pub controller_secondary: Option<String>,
@@ -34,9 +31,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             schema_version: SETTINGS_SCHEMA_VERSION,
-            model: "small".to_string(),
             language: "auto".to_string(),
-            gpu_enabled: true,
             ptt_mode: "hold".to_string(),
             controller_primary: "R4".to_string(),
             controller_secondary: None,
@@ -54,7 +49,6 @@ impl Settings {
             return defaults;
         };
 
-        let model = allowed_string(object, "model", MODELS).unwrap_or(defaults.model);
         let language = allowed_string(object, "language", LANGUAGES).unwrap_or(defaults.language);
         let ptt_mode = allowed_string(object, "ptt_mode", PTT_MODES).unwrap_or(defaults.ptt_mode);
         let controller_primary = allowed_string(object, "controller_primary", CONTROLLER_BUTTONS)
@@ -80,9 +74,7 @@ impl Settings {
 
         Self {
             schema_version: SETTINGS_SCHEMA_VERSION,
-            model,
             language,
-            gpu_enabled: strict_bool(object, "gpu_enabled").unwrap_or(defaults.gpu_enabled),
             ptt_mode,
             controller_primary,
             controller_secondary,
@@ -189,9 +181,7 @@ mod tests {
     #[test]
     fn defaults_match_product_contract() {
         let settings = Settings::default();
-        assert_eq!(settings.model, "small");
         assert_eq!(settings.language, "auto");
-        assert!(settings.gpu_enabled);
         assert_eq!(settings.ptt_mode, "hold");
         assert_eq!(settings.controller_primary, "R4");
         assert_eq!(settings.output_mode, "steam_input");
@@ -214,10 +204,8 @@ mod tests {
             "auto_start": 1,
             "unknown": "discard me"
         }));
-        assert_eq!(settings.schema_version, 1);
-        assert_eq!(settings.model, "small");
+        assert_eq!(settings.schema_version, SETTINGS_SCHEMA_VERSION);
         assert_eq!(settings.language, "auto");
-        assert!(settings.gpu_enabled);
         assert_eq!(settings.ptt_mode, "hold");
         assert_eq!(settings.controller_secondary, None);
         assert_eq!(settings.output_mode, "steam_input");
@@ -265,13 +253,13 @@ mod tests {
 
     #[test]
     fn patch_preserves_omitted_fields_and_normalizes_invalid_output_safely() {
-        let current = Settings::default().apply_patch(&json!({"model": "base"}));
+        let current = Settings::default().apply_patch(&json!({"controller_primary": "L4"}));
         let updated = current.apply_patch(&json!({
             "output_mode": "invalid",
             "schema_version": 999,
             "unknown": "discard me"
         }));
-        assert_eq!(updated.model, "base");
+        assert_eq!(updated.controller_primary, "L4");
         assert_eq!(updated.output_mode, "steam_input");
         assert_eq!(updated.schema_version, SETTINGS_SCHEMA_VERSION);
         assert!(serde_json::to_value(updated)
