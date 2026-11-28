@@ -68,7 +68,8 @@ const getControllerReadyCall = callable<[], unknown>("get_controller_ready");
 const getSnapshotCall = callable<[], unknown>("get_snapshot");
 const updateSettingsCall = callable<[settings: Settings], unknown>("update_settings");
 const setEnabledCall = callable<[enabled: boolean], unknown>("set_enabled");
-const recordStartCall = callable<[sessionId: number, playFeedback: boolean], unknown>("record_start");
+const recordStartCall = callable<[sessionId: number], unknown>("record_start");
+const playRecordingStartCueCall = callable<[sessionId: number], void>("play_recording_start_cue");
 const recordStopCall = callable<[sessionId: number, playFeedback: boolean], unknown>("record_stop");
 const cancelSessionCall = callable<[sessionId: number | null], unknown>("cancel_session");
 
@@ -78,6 +79,7 @@ export interface BackendClient {
   updateSettings(settings: Settings): Promise<CoreSnapshot>;
   setEnabled(enabled: boolean): Promise<CoreSnapshot>;
   recordStart(sessionId: number): Promise<CoreSnapshot>;
+  playRecordingStartCue(sessionId: number): Promise<void>;
   recordStop(sessionId: number): Promise<CoreSnapshot>;
   cancelSession(sessionId: number | null): Promise<CoreSnapshot>;
   onCoreEvent(listener: (event: CoreEvent) => void): () => void;
@@ -99,7 +101,10 @@ export function createBackendClient(uiSoundsEnabled: () => boolean): BackendClie
       return parseSnapshotResult(await setEnabledCall(enabled));
     },
     async recordStart(sessionId) {
-      return parseSnapshotResult(await recordStartCall(sessionId, uiSoundsEnabled()));
+      return parseSnapshotResult(await recordStartCall(sessionId));
+    },
+    async playRecordingStartCue(sessionId) {
+      if (uiSoundsEnabled()) await playRecordingStartCueCall(sessionId);
     },
     async recordStop(sessionId) {
       return parseSnapshotResult(await recordStopCall(sessionId, uiSoundsEnabled()));

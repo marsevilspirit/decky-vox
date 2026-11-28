@@ -504,7 +504,7 @@ class BridgeTestCase(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_recording_cues_are_optional_and_stop_follows_recorder_ack(self):
+    async def test_recording_cues_are_optional_and_follow_recorder_ack(self):
         plugin = main.Plugin()
         bridge = mock.Mock(startup_timeout=90.0)
         playback = []
@@ -513,16 +513,67 @@ class BridgeTestCase(unittest.IsolatedAsyncioTestCase):
             return {"phase": "transcribing" if method == "record_stop" else "recording"}
         bridge.call = call
         plugin._bridge = bridge
-        plugin._queue_recording_cue = lambda name: playback.append(name)
+        plugin._queue_recording_cue = lambda name, *_: playback.append(name)
 
         await plugin.record_start(41, True)
         await plugin.record_stop(41, True)
         await plugin.record_start(42, False)
         await plugin.record_stop(42, False)
         self.assertEqual(playback, [
-            "recording-start", "record_start", "record_stop",
+            "record_start", "recording-start", "record_stop",
             "recording-stop", "record_start", "record_stop",
         ])
+
+    async def test_failed_start_does_not_queue_a_cue(self):
+        plugin = main.Plugin()
+        plugin._bridge = mock.Mock(
+            startup_timeout=90.0,
+            call=mock.AsyncMock(side_effect=main.BridgeError(
+                "MICROPHONE_UNAVAILABLE", "no samples",
+            )),
+        )
+        plugin._queue_recording_cue = mock.Mock()
+        with self.assertRaises(main.BridgeError):
+            await plugin.record_start(41, True)
+        plugin._queue_recording_cue.assert_not_called()
+
+    async def test_start_cue_command_uses_the_existing_playback_queue(self):
+        plugin = main.Plugin()
+        plugin._bridge = mock.Mock(
+            startup_timeout=90.0,
+            call=mock.AsyncMock(return_value={"phase": "recording"}),
+        )
+        plugin._queue_recording_cue = mock.Mock()
+        await plugin.play_recording_start_cue(41)
+        plugin._queue_recording_cue.assert_not_called()
+        await plugin.record_start(41)
+        await plugin.play_recording_start_cue(42)
+        await plugin.play_recording_start_cue(41)
+        await plugin.play_recording_start_cue(41)
+        plugin._queue_recording_cue.assert_called_once_with("recording-start", plugin._start_cue)
+
+    async def test_stop_invalidates_a_start_cue_waiting_behind_previous_playback(self):
+        plugin = main.Plugin()
+        plugin._bridge = mock.Mock(
+            plugin_dir="/plugin",
+            startup_timeout=90.0,
+            _child_environment=mock.Mock(return_value={}),
+            call=mock.AsyncMock(side_effect=[
+                {"phase": "recording"},
+                {"phase": "transcribing"},
+            ]),
+        )
+        previous = asyncio.get_running_loop().create_future()
+        plugin._cue_task = previous
+        with mock.patch.object(asyncio, "create_subprocess_exec", new_callable=mock.AsyncMock) as spawn:
+            spawn.return_value = mock.Mock(wait=mock.AsyncMock(return_value=0))
+            await plugin.record_start(42, True)
+            queued = plugin._cue_task
+            self.assertIsNot(queued, previous)
+            await plugin.record_stop(42)
+            previous.set_result(None)
+            await queued
+        spawn.assert_not_called()
 
     async def test_recording_cue_uses_the_linux_audio_session(self):
         plugin = main.Plugin()

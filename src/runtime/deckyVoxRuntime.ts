@@ -283,7 +283,16 @@ export class DeckyVoxRuntime {
       this.patchState({ lastOutcome: null, recordingNotice: null, error: null });
       void this.serialize(async () => {
         try {
-          await this.applySnapshotResponse(this.backend.recordStart(session.id));
+          const snapshot = await this.backend.recordStart(session.id);
+          this.applySnapshot(snapshot);
+          if (
+            snapshot.phase === "recording" &&
+            this.state.phase === "recording" &&
+            this.currentSession === session &&
+            !session.stopRequested
+          ) {
+            void this.backend.playRecordingStartCue(session.id).catch(() => {});
+          }
         } catch (error) {
           if (this.currentSession === session) {
             this.cancelLocalSession();

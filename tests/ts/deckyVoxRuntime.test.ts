@@ -79,6 +79,10 @@ class FakeBackend implements BackendClient {
     return this.deferredStart ?? snapshot("recording", true, { settings: this.settings });
   }
 
+  async playRecordingStartCue(sessionId: number) {
+    this.calls.push(`recording_start_cue:${sessionId}`);
+  }
+
   async recordStop(sessionId: number) {
     this.calls.push(`record_stop:${sessionId}`);
     if (this.failRecordStop) throw new Error("record stop failed");
@@ -436,11 +440,13 @@ test("Recording waits for microphone acknowledgement and preserves the pending s
   await waitFor(() => backend.calls.includes("record_start:1"), "record_start was not called");
   assert.equal(harness.runtime.visibleStatus(), "Starting");
   assert.equal(harness.runtime.getState().phase, "ready");
+  assert.equal(backend.calls.some((call) => call.startsWith("recording_start_cue:")), false);
   harness.press({ ...r4(true), controllerId: 1 });
   harness.press({ ...r4(false), controllerId: 1 });
 
   resolveStart(snapshot("recording"));
   await waitFor(() => harness.runtime.visibleStatus() === "Recording", "recording was not acknowledged");
+  assert.deepEqual(backend.calls.filter((call) => call.startsWith("recording_start_cue:")), ["recording_start_cue:1"]);
   harness.press(r4(false));
   await waitFor(() => backend.calls.includes("record_stop:1"), "owner release did not stop recording");
   assert.deepEqual(
@@ -467,11 +473,28 @@ test("rapid hold press/release serializes record_start before record_stop", asyn
   if (!resolveStart) throw new Error("missing deferred resolver");
   resolveStart(snapshot("recording"));
   await waitFor(() => backend.calls.includes("record_stop:1"), "record_stop was not called");
+  assert.equal(backend.calls.some((call) => call.startsWith("recording_start_cue:")), false);
   assert.deepEqual(
     backend.calls.filter((call) => call.startsWith("record_")),
     ["record_start:1", "record_stop:1"],
   );
   harness.runtime.dispose();
+});
+
+test("microphone startup failure does not play the start cue", async (t) => {
+  const backend = new FakeBackend();
+  let rejectStart!: (error: Error) => void;
+  backend.deferredStart = new Promise((_, reject) => {
+    rejectStart = reject;
+  });
+  const harness = createRuntime(backend);
+  t.after(() => harness.runtime.dispose());
+  await waitFor(() => harness.runtime.getState().phase === "ready", "runtime did not initialize");
+  harness.press(r4(true));
+  await waitFor(() => backend.calls.includes("record_start:1"), "record_start was not called");
+  rejectStart(new Error("microphone did not produce samples"));
+  await waitFor(() => harness.runtime.visibleStatus() === "Failed", "failure did not reach runtime");
+  assert.equal(backend.calls.some((call) => call.startsWith("recording_start_cue:")), false);
 });
 
 test("old instance, duplicate sequence, and stale session outputs are rejected", async () => {

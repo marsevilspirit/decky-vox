@@ -7,6 +7,7 @@ the Decky frontend.
 
 import asyncio
 from contextlib import suppress
+from dataclasses import dataclass
 import itertools
 import json
 import os
@@ -597,8 +598,16 @@ def _decky_directory(primary: str, fallback: str, default: str) -> str:
     return os.path.abspath(value)
 
 
+@dataclass
+class RecordingStartCue:
+    session_id: int
+    can_queue: bool = False
+
+
 class Plugin:
     """Decky lifecycle, native back-grip events, and the Rust control bridge."""
+
+    _start_cue: Optional[RecordingStartCue] = None
 
     async def _main(self) -> None:
         async def emit_controller(state):
@@ -667,19 +676,31 @@ class Plugin:
 
     async def set_enabled(self, enabled: bool) -> Any:
         bridge = self._core()
+        if not enabled:
+            self._clear_start_cue()
         return await bridge.call(
             "set_enabled",
             {"enabled": enabled},
             timeout=bridge.startup_timeout if enabled else None,
         )
 
-    def _queue_recording_cue(self, name: str) -> None:
+    def _clear_start_cue(self, session_id: Optional[int] = None) -> None:
+        cue = self._start_cue
+        if cue is not None and (session_id is None or cue.session_id == session_id):
+            self._start_cue = None
+
+    def _queue_recording_cue(
+        self, name: str, start_cue: Optional[RecordingStartCue] = None,
+    ) -> None:
         bridge = self._core()
         previous = getattr(self, "_cue_task", None)
 
         async def play():
             if previous is not None:
                 await previous
+            # The previous cue may have outlasted this recording.
+            if start_cue is not None and self._start_cue is not start_cue:
+                return
             env = bridge._child_environment()
             if sys.platform == "linux":
                 # Use the same audio session as the Rust recorder under Decky Loader.
@@ -709,15 +730,29 @@ class Plugin:
 
     async def record_start(self, session_id: int, play_feedback: bool = False) -> Any:
         bridge = self._core()
-        if play_feedback is True:
-            self._queue_recording_cue("recording-start")
-        return await bridge.call(
+        cue = RecordingStartCue(session_id)
+        self._start_cue = cue
+        snapshot = await bridge.call(
             "record_start",
             {"session_id": session_id},
             timeout=bridge.startup_timeout,
         )
+        if self._start_cue is cue and snapshot.get("phase") == "recording":
+            cue.can_queue = True
+            # Older frontends can still request the cue with record_start.
+            if play_feedback is True:
+                await self.play_recording_start_cue(session_id)
+        return snapshot
+
+    async def play_recording_start_cue(self, session_id: int) -> None:
+        cue = self._start_cue
+        if cue is None or cue.session_id != session_id or not cue.can_queue:
+            return
+        cue.can_queue = False
+        self._queue_recording_cue("recording-start", cue)
 
     async def record_stop(self, session_id: int, play_feedback: bool = False) -> Any:
+        self._clear_start_cue(session_id)
         snapshot = await self._core().call(
             "record_stop",
             {"session_id": session_id},
@@ -728,6 +763,7 @@ class Plugin:
         return snapshot
 
     async def cancel_session(self, session_id: Optional[int] = None) -> Any:
+        self._clear_start_cue(session_id)
         bridge = self._core()
         return await bridge.call(
             "cancel_session",
@@ -736,6 +772,7 @@ class Plugin:
         )
 
     async def _unload(self) -> None:
+        self._clear_start_cue()
         grips = getattr(self, "_grip_task", None)
         if grips is not None:
             grips.cancel()
