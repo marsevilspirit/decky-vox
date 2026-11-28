@@ -11,6 +11,7 @@ import itertools
 import json
 import os
 import signal
+import sys
 import uuid
 from typing import Any, Dict, Optional
 
@@ -672,20 +673,59 @@ class Plugin:
             timeout=bridge.startup_timeout if enabled else None,
         )
 
-    async def record_start(self, session_id: int) -> Any:
+    def _queue_recording_cue(self, name: str) -> None:
         bridge = self._core()
+        previous = getattr(self, "_cue_task", None)
+
+        async def play():
+            if previous is not None:
+                await previous
+            env = bridge._child_environment()
+            if sys.platform == "linux":
+                # Use the same audio session as the Rust recorder under Decky Loader.
+                audio_runtime_dir = "/run/user/{}".format(os.geteuid())
+                env["XDG_RUNTIME_DIR"] = audio_runtime_dir
+                env["PIPEWIRE_RUNTIME_DIR"] = audio_runtime_dir
+            try:
+                player = await asyncio.create_subprocess_exec(
+                    "/usr/bin/pw-play",
+                    "--latency", "20ms",
+                    os.path.join(bridge.plugin_dir, "assets", name + ".wav"),
+                    env=env,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+            except OSError:
+                return
+            try:
+                await asyncio.wait_for(player.wait(), timeout=0.5)
+            except asyncio.TimeoutError:
+                with suppress(ProcessLookupError):
+                    player.kill()
+                await player.wait()
+
+        self._cue_task = asyncio.create_task(play())
+
+    async def record_start(self, session_id: int, play_feedback: bool = False) -> Any:
+        bridge = self._core()
+        if play_feedback is True:
+            self._queue_recording_cue("recording-start")
         return await bridge.call(
             "record_start",
             {"session_id": session_id},
             timeout=bridge.startup_timeout,
         )
 
-    async def record_stop(self, session_id: int) -> Any:
-        return await self._core().call(
+    async def record_stop(self, session_id: int, play_feedback: bool = False) -> Any:
+        snapshot = await self._core().call(
             "record_stop",
             {"session_id": session_id},
             timeout=DEFAULT_CONTROL_TIMEOUT_SECONDS,
         )
+        if play_feedback is True and snapshot.get("phase") == "transcribing":
+            self._queue_recording_cue("recording-stop")
+        return snapshot
 
     async def cancel_session(self, session_id: Optional[int] = None) -> Any:
         bridge = self._core()
@@ -704,6 +744,9 @@ class Plugin:
         bridge = getattr(self, "_bridge", None)
         if bridge is not None:
             await bridge.close()
+        cue = getattr(self, "_cue_task", None)
+        if cue is not None:
+            await cue
 
     async def _uninstall(self) -> None:
         # Decky owns the settings directory.

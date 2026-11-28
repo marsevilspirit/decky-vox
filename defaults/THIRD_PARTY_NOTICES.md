@@ -18,3 +18,10 @@ designed to run with the following third-party work.
 - Copyright: 2024 mimed95
 - Use: selectively adapted controller-listener and SteamOS environment patterns.
 - License text: `licenses/decky-voxtype-BSD-3-Clause.txt`
+
+## Decky AI
+
+- Project: <https://github.com/marsevilspirit/decky-ai>
+- License: BSD 3-Clause
+- Use: adapted voice overlay styles, waveform, starting cue, and derived ending cue.
+- License text: `licenses/decky-ai-BSD-3-Clause.txt`

@@ -4,6 +4,10 @@ Decky Vox 是面向 Steam Deck / Decky Loader 的按键语音输入插件。按�
 由云端 API 转写，再通过 Steam 控制器键盘接口把文字输入当前获得焦点的文本框。
 自动按 Enter 默认关闭。
 
+按下 R4 和录音停止时会播放短提示音，使用 Steam 的界面音效开关。麦克风就绪后，
+屏幕底部居中的冷蓝浮层和五柱波形沿用 Decky AI 的风格。松开 R4 后，浮层显示「转写中」，
+处理结束后消失，此时可以开始下一句。
+
 ## 安装与云端配置
 
 1. 在 Steam Deck 上安装并启用 [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader)。

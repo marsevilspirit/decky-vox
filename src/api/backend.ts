@@ -68,8 +68,8 @@ const getControllerReadyCall = callable<[], unknown>("get_controller_ready");
 const getSnapshotCall = callable<[], unknown>("get_snapshot");
 const updateSettingsCall = callable<[settings: Settings], unknown>("update_settings");
 const setEnabledCall = callable<[enabled: boolean], unknown>("set_enabled");
-const recordStartCall = callable<[sessionId: number], unknown>("record_start");
-const recordStopCall = callable<[sessionId: number], unknown>("record_stop");
+const recordStartCall = callable<[sessionId: number, playFeedback: boolean], unknown>("record_start");
+const recordStopCall = callable<[sessionId: number, playFeedback: boolean], unknown>("record_stop");
 const cancelSessionCall = callable<[sessionId: number | null], unknown>("cancel_session");
 
 export interface BackendClient {
@@ -84,7 +84,7 @@ export interface BackendClient {
   onBridgeStatus(listener: (status: BridgeStatus) => void): () => void;
 }
 
-export function createBackendClient(): BackendClient {
+export function createBackendClient(uiSoundsEnabled: () => boolean): BackendClient {
   return {
     async hello() {
       return parseHello(await helloCall());
@@ -99,10 +99,10 @@ export function createBackendClient(): BackendClient {
       return parseSnapshotResult(await setEnabledCall(enabled));
     },
     async recordStart(sessionId) {
-      return parseSnapshotResult(await recordStartCall(sessionId));
+      return parseSnapshotResult(await recordStartCall(sessionId, uiSoundsEnabled()));
     },
     async recordStop(sessionId) {
-      return parseSnapshotResult(await recordStopCall(sessionId));
+      return parseSnapshotResult(await recordStopCall(sessionId, uiSoundsEnabled()));
     },
     async cancelSession(sessionId) {
       return parseSnapshotResult(await cancelSessionCall(sessionId));

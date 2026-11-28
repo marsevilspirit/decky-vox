@@ -12,11 +12,16 @@ use uuid::Uuid;
 
 const MAX_SAMPLES: usize = SAMPLE_RATE * 60;
 const MAX_PCM_BYTES: usize = MAX_SAMPLES * 2;
+const LEVEL_WINDOW_BYTES: usize = SAMPLE_RATE * 2 * 64 / 1000;
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
+    AudioLevel {
+        session_id: u64,
+        level: u8,
+    },
     Transcribing {
         session_id: u64,
     },
@@ -167,40 +172,46 @@ impl Engine for CloudEngine {
             if ready_tx.send(()).is_err() {
                 return;
             }
-            let mut pcm = Vec::new();
-            let captured = input.take(MAX_PCM_BYTES as u64).read_to_end(&mut pcm);
+            let captured = read_pcm(input, |level| {
+                if !control.cancelled.load(Ordering::Acquire)
+                    && !control.stop_requested.load(Ordering::Acquire)
+                {
+                    let _ = events.send(EngineEvent::AudioLevel { session_id, level });
+                }
+            });
             if control.cancelled.load(Ordering::Acquire) {
                 return;
             }
             let stop_requested = control.stop_requested.load(Ordering::Acquire);
-            let event = if captured.is_err() || (!stop_requested && pcm.len() != MAX_PCM_BYTES) {
-                EngineEvent::Failure {
+            let event = match captured {
+                Ok(mut pcm) if stop_requested || pcm.len() == MAX_PCM_BYTES => {
+                    let _ = events.send(EngineEvent::Transcribing { session_id });
+                    pcm.truncate(pcm.len() / 2 * 2);
+                    let result = if pcm.iter().all(|&byte| byte == 0) {
+                        Ok(String::new())
+                    } else if control.cancelled.load(Ordering::Acquire) {
+                        return;
+                    } else {
+                        config.transcribe(&pcm, &language)
+                    };
+                    match result {
+                        Ok(text) => EngineEvent::Transcription {
+                            session_id,
+                            text,
+                            stop_requested,
+                        },
+                        Err(error) => EngineEvent::Failure {
+                            session_id: Some(session_id),
+                            code: error.code().into(),
+                            message: error.to_string(),
+                        },
+                    }
+                }
+                _ => EngineEvent::Failure {
                     session_id: Some(session_id),
                     code: "MICROPHONE_UNAVAILABLE".into(),
                     message: "The microphone stopped during recording".into(),
-                }
-            } else {
-                let _ = events.send(EngineEvent::Transcribing { session_id });
-                pcm.truncate(pcm.len() / 2 * 2);
-                let result = if pcm.iter().all(|&byte| byte == 0) {
-                    Ok(String::new())
-                } else if control.cancelled.load(Ordering::Acquire) {
-                    return;
-                } else {
-                    config.transcribe(&pcm, &language)
-                };
-                match result {
-                    Ok(text) => EngineEvent::Transcription {
-                        session_id,
-                        text,
-                        stop_requested,
-                    },
-                    Err(error) => EngineEvent::Failure {
-                        session_id: Some(session_id),
-                        code: error.code().into(),
-                        message: error.to_string(),
-                    },
-                }
+                },
             };
             if !control.cancelled.load(Ordering::Acquire) {
                 let _ = events.send(event);
@@ -231,6 +242,33 @@ impl Engine for CloudEngine {
             stop_child_group(recorder, STOP_TIMEOUT).map_err(|_| stop())?;
         }
         Ok(())
+    }
+}
+
+fn read_pcm(input: impl Read, mut on_level: impl FnMut(u8)) -> io::Result<Vec<u8>> {
+    let mut input = input.take(MAX_PCM_BYTES as u64);
+    let mut buffer = [0; 4096];
+    let mut pcm = Vec::new();
+    let mut measured = 0;
+    loop {
+        match input.read(&mut buffer) {
+            Ok(0) => return Ok(pcm),
+            Ok(count) => pcm.extend_from_slice(&buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+        let complete = pcm.len() / 2 * 2;
+        if complete - measured >= LEVEL_WINDOW_BYTES {
+            let window = &pcm[measured..complete];
+            let power: f64 = window
+                .chunks_exact(2)
+                .map(|sample| f64::from(i16::from_le_bytes([sample[0], sample[1]])).powi(2))
+                .sum();
+            let rms = (power / (window.len() / 2) as f64).sqrt() / 32768.0;
+            let db = 20.0 * rms.max(1e-5).log10();
+            on_level((((db + 64.0) / 52.0).clamp(0.0, 1.0) * 100.0).round() as u8);
+            measured = complete;
+        }
     }
 }
 
@@ -266,6 +304,18 @@ pub fn clean_legacy_transcripts(runtime_dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pcm_reader_keeps_original_audio_and_reports_silence_and_voice() {
+        let mut input = vec![0; 4096];
+        input.extend(4400_i16.to_le_bytes().repeat(2048));
+        let mut levels = Vec::new();
+        let audio = read_pcm(input.as_slice(), |level| levels.push(level)).unwrap();
+        assert_eq!(audio, input);
+        assert_eq!(levels.len(), 2);
+        assert_eq!(levels[0], 0);
+        assert!(levels[1] > 70);
+    }
 
     #[test]
     fn startup_removes_legacy_transcript_files_in_vox_scratch_space() {

@@ -10,19 +10,21 @@ import {
   createBrowserClipboardWriter,
 } from "./runtime/outputCoordinator";
 import { DeckyVoxPanel } from "./ui/DeckyVoxPanel";
+import { installRecordingIndicator, steamUiSoundsEnabled } from "./ui/recordingIndicator";
 
 export default definePlugin(() => {
   const output = new OutputCoordinator(
     createSteamTextInput(),
     createBrowserClipboardWriter(),
   );
-  const runtime = new DeckyVoxRuntime(createBackendClient(), output, {
+  const runtime = new DeckyVoxRuntime(createBackendClient(steamUiSoundsEnabled), output, {
     registerController: registerDeckGripInput,
   });
 
   // Runtime ownership is plugin-wide, so controller and output listeners keep
   // working while the quick-access panel's React tree is closed. This lifecycle
   // pattern is informed by mimed95/decky-voxtype (BSD-3-Clause).
+  const removeIndicator = installRecordingIndicator(runtime);
   runtime.start();
 
   return {
@@ -31,6 +33,7 @@ export default definePlugin(() => {
     content: <DeckyVoxPanel runtime={runtime} />,
     icon: <FaMicrophone />,
     onDismount() {
+      removeIndicator();
       runtime.dispose();
     },
   };

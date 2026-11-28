@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import stat
 import struct
@@ -13,7 +14,12 @@ from typing import Dict, Iterable, List
 
 
 TOP_LEVEL = "decky-vox"
+RECORDING_CUES = {
+    "assets/recording-start.wav": "923b3d4e517a4cc801bf1dcc6a2904a85ddbbf6b796afbb2f771a57ef591ad0f",
+    "assets/recording-stop.wav": "869e8d772f9ea37fcc3f860ae6ae692a84ca0ac640b35d1a1a35ef4e71cc9880",
+}
 REQUIRED_FILES = {
+    *RECORDING_CUES,
     "dist/index.js",
     "bin/decky-vox-core",
     "main.py",
@@ -23,6 +29,7 @@ REQUIRED_FILES = {
     "README.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
+    "licenses/decky-ai-BSD-3-Clause.txt",
     "licenses/decky-plugin-template-BSD-3-Clause.txt",
     "licenses/decky-voxtype-BSD-3-Clause.txt",
 }
@@ -103,12 +110,19 @@ def validate(path: Path) -> List[str]:
 
         for name in files:
             parts = PurePosixPath(name).parts
-            if BANNED_PARTS.intersection(parts) or name.endswith(
-                (".part", ".wav", ".onnx", ".gguf", ".safetensors")
-            ) or parts[-1].startswith("ggml-"):
+            if (
+                BANNED_PARTS.intersection(parts)
+                or name.endswith((".part", ".onnx", ".gguf", ".safetensors"))
+                or (name.endswith(".wav") and name not in RECORDING_CUES)
+                or parts[-1].startswith("ggml-")
+            ):
                 raise ZipValidationError(f"local model, private config, or temporary file included: {name}")
             if name.startswith("bin/") and name != CORE:
                 raise ZipValidationError(f"unexpected binary: {name}")
+
+        for name, digest in RECORDING_CUES.items():
+            if hashlib.sha256(archive.read(files[name])).hexdigest() != digest:
+                raise ZipValidationError(f"unexpected recording cue contents: {name}")
 
         package = json.loads(archive.read(files["package.json"]))
         plugin = json.loads(archive.read(files["plugin.json"]))

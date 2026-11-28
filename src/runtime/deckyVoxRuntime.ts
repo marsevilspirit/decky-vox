@@ -37,6 +37,7 @@ export interface RuntimeState {
   controllerReady: boolean;
   controllerError: string | null;
   cloudConfigured: boolean;
+  micLevel: number;
   lastOutcome: OutputOutcome | null;
   error: string | null;
   bridgeCode: string | null;
@@ -46,6 +47,7 @@ interface ActiveSession {
   id: number;
   startOutputMode: OutputMode;
   outputConsumed: boolean;
+  stopRequested: boolean;
 }
 
 type StateListener = () => void;
@@ -67,6 +69,7 @@ const INITIAL_STATE: RuntimeState = {
   controllerReady: false,
   controllerError: null,
   cloudConfigured: false,
+  micLevel: 0,
   lastOutcome: null,
   error: null,
   bridgeCode: null,
@@ -143,7 +146,8 @@ export class DeckyVoxRuntime {
       case "setup_required":
         return "Setup required";
       case "ready":
-        return this.currentSession && !this.currentSession.outputConsumed ? "Starting" : "Ready";
+        if (!this.currentSession) return "Ready";
+        return this.currentSession.outputConsumed ? "Transcribing" : "Starting";
       case "recording":
         return "Recording";
       case "transcribing":
@@ -264,6 +268,7 @@ export class DeckyVoxRuntime {
             ? "steam_input"
             : this.state.settings.output_mode,
         outputConsumed: false,
+        stopRequested: false,
       };
       this.currentSession = session;
       this.patchState({ lastOutcome: null, error: null });
@@ -283,6 +288,7 @@ export class DeckyVoxRuntime {
 
     const session = this.currentSession;
     if (!session) return;
+    session.stopRequested = true;
     this.patchState({ phase: "transcribing" });
     void this.serialize(async () => {
       try {
@@ -321,6 +327,20 @@ export class DeckyVoxRuntime {
             "INVALID_BACKEND_EVENT",
             `Invalid backend event: ${errorMessage(error)}`,
           );
+        }
+        break;
+      }
+      case "audio_level": {
+        const meter = asRecord(event.payload);
+        const session = this.currentSession;
+        const level = meter?.level;
+        if (
+          this.state.phase === "recording" &&
+          session && !session.stopRequested && meter?.session_id === session.id &&
+          typeof level === "number" && Number.isInteger(level) &&
+          level >= 0 && level <= 100 && level !== this.state.micLevel
+        ) {
+          this.patchState({ micLevel: level });
         }
         break;
       }
@@ -401,11 +421,11 @@ export class DeckyVoxRuntime {
       if (session && payload.session_id === session.id && !session.outputConsumed) {
         session.outputConsumed = true;
         if (decision.reason === "empty_transcript" || decision.reason === "no_speech") {
+          this.finishLocalSession(session);
           this.patchState({ lastOutcome: "No speech recognized", error: null });
-          this.finishLocalSession(session);
         } else if (decision.reason === "transcription_failed") {
-          this.patchState({ lastOutcome: "Failed", error: payload.error ?? "Transcription failed" });
           this.finishLocalSession(session);
+          this.patchState({ lastOutcome: "Failed", error: payload.error ?? "Transcription failed" });
         }
       }
       return;
@@ -429,8 +449,8 @@ export class DeckyVoxRuntime {
         this.state.bridgeCode === null,
     );
     if (this.currentSession === session) {
-      this.patchState({ lastOutcome: result.outcome, error: result.error ?? null });
       this.finishLocalSession(session);
+      this.patchState({ lastOutcome: result.outcome, error: result.error ?? null });
     }
   }
 
@@ -504,7 +524,7 @@ export class DeckyVoxRuntime {
     this.patchState({
       initialized: true,
       settings,
-      phase,
+      phase: phase === "recording" && this.currentSession?.stopRequested ? "transcribing" : phase,
       enabled: snapshot.enabled === true,
       cloudConfigured: snapshot.cloud_configured === true,
       error: snapshotError,
@@ -570,7 +590,9 @@ export class DeckyVoxRuntime {
 
   private patchState(patch: Partial<RuntimeState>): void {
     if (this.disposed) return;
-    this.state = { ...this.state, ...patch };
+    const state = { ...this.state, ...patch };
+    if (state.phase !== "recording") state.micLevel = 0;
+    this.state = state;
     for (const listener of this.listeners) listener();
   }
 }

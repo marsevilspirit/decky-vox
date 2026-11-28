@@ -492,18 +492,24 @@ test("failed snapshot during auto-send delay permanently suppresses Return", asy
   harness.runtime.dispose();
 });
 
-test("Ready snapshot during auto-send delay permits exactly one Return pair", async () => {
+test("auto-send stays busy until the Return pair finishes and the next R4 is accepted", async () => {
   const backend = new FakeBackend();
   const controlled = controlledSendDelay();
   const output = createOutputTracker(controlled.delay);
   const harness = await beginPendingAutoSend(backend, output);
+  const statuses: string[] = [];
+  harness.runtime.subscribe(() => statuses.push(harness.runtime.visibleStatus()));
 
   backend.emitCore(snapshotEvent(2, "ready", true));
+  assert.equal(statuses.at(-1), "Transcribing");
   controlled.release();
   await waitFor(() => output.keys.length === 2, "Return was not pressed and released");
 
   assert.deepEqual(output.keys, [true, false]);
   assert.equal(harness.runtime.getState().lastOutcome, "Sent");
+  assert.equal(statuses.at(-1), "Ready");
+  harness.press(r4(true));
+  await waitFor(() => backend.calls.includes("record_start:2"), "next R4 did not start a session");
   harness.runtime.dispose();
 });
 
@@ -685,5 +691,34 @@ test("losing the deck grip device cancels recording and blocks further button ev
   assert.deepEqual(output.texts, []);
   assert.equal(backend.calls.includes("record_stop:1"), false);
   assert.equal(harness.runtime.getState().controllerReady, false);
+  harness.runtime.dispose();
+});
+
+test("only the active recording updates the microphone level", async () => {
+  const backend = new FakeBackend();
+  const harness = createRuntime(backend);
+  await waitFor(() => harness.runtime.getState().phase === "ready", "runtime did not initialize");
+  harness.press(r4(true));
+  await waitFor(() => harness.runtime.getState().phase === "recording", "recording did not start");
+  const level = (seq: number, sessionId: number, value: number) => {
+    backend.emitCore({
+      v: PROTOCOL_VERSION,
+      kind: "event",
+      instance_id: INSTANCE_ID,
+      seq,
+      name: "audio_level",
+      payload: { session_id: sessionId, level: value },
+    });
+  };
+
+  level(10, 99, 95);
+  assert.equal(harness.runtime.getState().micLevel, 0);
+  level(11, 1, 72);
+  assert.equal(harness.runtime.getState().micLevel, 72);
+  level(12, 1, 101);
+  assert.equal(harness.runtime.getState().micLevel, 72);
+  harness.press(r4(false));
+  level(13, 1, 90);
+  assert.equal(harness.runtime.getState().micLevel, 0);
   harness.runtime.dispose();
 });

@@ -504,6 +504,46 @@ class BridgeTestCase(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_recording_cues_are_optional_and_stop_follows_recorder_ack(self):
+        plugin = main.Plugin()
+        bridge = mock.Mock(startup_timeout=90.0)
+        playback = []
+        async def call(method, params, timeout=None):
+            playback.append(method)
+            return {"phase": "transcribing" if method == "record_stop" else "recording"}
+        bridge.call = call
+        plugin._bridge = bridge
+        plugin._queue_recording_cue = lambda name: playback.append(name)
+
+        await plugin.record_start(41, True)
+        await plugin.record_stop(41, True)
+        await plugin.record_start(42, False)
+        await plugin.record_stop(42, False)
+        self.assertEqual(playback, [
+            "recording-start", "record_start", "record_stop",
+            "recording-stop", "record_start", "record_stop",
+        ])
+
+    async def test_recording_cue_uses_the_linux_audio_session(self):
+        plugin = main.Plugin()
+        plugin._bridge = mock.Mock(
+            plugin_dir="/plugin",
+            _child_environment=mock.Mock(return_value={
+                "XDG_RUNTIME_DIR": "/loader/runtime",
+                "PIPEWIRE_RUNTIME_DIR": "/loader/pipewire",
+            }),
+        )
+        player = mock.Mock(wait=mock.AsyncMock(return_value=0))
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.object(
+            os, "geteuid", return_value=1000,
+        ), mock.patch.object(asyncio, "create_subprocess_exec", new_callable=mock.AsyncMock) as spawn:
+            spawn.return_value = player
+            plugin._queue_recording_cue("recording-start")
+            await plugin._cue_task
+        env = spawn.await_args.kwargs["env"]
+        self.assertEqual(env["XDG_RUNTIME_DIR"], "/run/user/1000")
+        self.assertEqual(env["PIPEWIRE_RUNTIME_DIR"], "/run/user/1000")
+
 
 if __name__ == "__main__":
     unittest.main()

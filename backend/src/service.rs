@@ -181,6 +181,21 @@ impl<E: Engine> Service<E> {
 
     pub fn handle_engine_event(&mut self, event: EngineEvent) -> Vec<Event> {
         match event {
+            EngineEvent::AudioLevel { session_id, level } => {
+                if self.phase == BackendPhase::Recording
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.id == session_id)
+                {
+                    vec![self.event(
+                        "audio_level",
+                        json!({"session_id": session_id, "level": level}),
+                    )]
+                } else {
+                    Vec::new()
+                }
+            }
             EngineEvent::Transcribing { session_id } => {
                 if self.phase == BackendPhase::Recording
                     && self

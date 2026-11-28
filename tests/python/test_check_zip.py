@@ -6,7 +6,10 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from scripts.check_zip import REQUIRED_FILES, ZipValidationError, validate
+from scripts.check_zip import RECORDING_CUES, REQUIRED_FILES, ZipValidationError, validate
+
+
+DEFAULTS = Path(__file__).resolve().parents[2] / "defaults"
 
 
 def fake_elf(machine=62):
@@ -35,8 +38,9 @@ class CheckZipTests(unittest.TestCase):
     def tearDown(self):
         self.temporary_directory.cleanup()
 
-    def write_fixture(self, core_machine=62, omit=None, extra=None):
+    def write_fixture(self, core_machine=62, omit=None, extra=None, overrides=None):
         omit = omit or set()
+        overrides = overrides or {}
         core = fake_elf(core_machine)
         package = {"name": "decky-vox"}
         plugin = {"name": "Decky Vox", "flags": []}
@@ -51,6 +55,9 @@ class CheckZipTests(unittest.TestCase):
                     add_file(archive, relative, json.dumps(package).encode())
                 elif relative == "plugin.json":
                     add_file(archive, relative, json.dumps(plugin).encode())
+                elif relative in RECORDING_CUES:
+                    cue = overrides.get(relative, (DEFAULTS / relative).read_bytes())
+                    add_file(archive, relative, cue)
                 else:
                     add_file(archive, relative)
             if extra:
@@ -73,8 +80,14 @@ class CheckZipTests(unittest.TestCase):
         with self.assertRaisesRegex(ZipValidationError, "not x86-64 ELF"):
             validate(self.zip_path)
 
+    def test_rejects_audio_replacing_a_packaged_recording_cue(self):
+        stop_cue = (DEFAULTS / "assets/recording-stop.wav").read_bytes()
+        self.write_fixture(overrides={"assets/recording-start.wav": stop_cue})
+        with self.assertRaisesRegex(ZipValidationError, "recording cue"):
+            validate(self.zip_path)
+
     def test_rejects_local_models_and_private_configuration(self):
-        for relative in ("bin/voxtype", "data/ggml-small.bin", "settings/cloud.json"):
+        for relative in ("bin/voxtype", "data/ggml-small.bin", "settings/cloud.json", "data/capture.wav"):
             with self.subTest(relative=relative):
                 self.write_fixture(extra=relative)
                 with self.assertRaises(ZipValidationError):
