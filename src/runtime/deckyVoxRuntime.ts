@@ -29,6 +29,8 @@ export type VisibleStatus =
   | "Transcribing"
   | "Failed";
 
+export type RecordingNotice = "no-speech" | "transcription-failed" | "copied";
+
 export interface RuntimeState {
   initialized: boolean;
   settings: Settings;
@@ -39,6 +41,7 @@ export interface RuntimeState {
   cloudConfigured: boolean;
   micLevel: number;
   lastOutcome: OutputOutcome | null;
+  recordingNotice: RecordingNotice | null;
   error: string | null;
   bridgeCode: string | null;
 }
@@ -71,6 +74,7 @@ const INITIAL_STATE: RuntimeState = {
   cloudConfigured: false,
   micLevel: 0,
   lastOutcome: null,
+  recordingNotice: null,
   error: null,
   bridgeCode: null,
 };
@@ -159,7 +163,7 @@ export class DeckyVoxRuntime {
     if (this.disposed) return;
     if (!enabled) {
       this.cancelLocalSession();
-      this.patchState({ enabled: false, phase: "stopped", error: null });
+      this.patchState({ enabled: false, phase: "stopped", recordingNotice: null, error: null });
       await this.serialize(async () => {
         // Disabling also cancels the active backend session.
         await this.applySnapshotResponse(this.backend.setEnabled(false));
@@ -271,7 +275,7 @@ export class DeckyVoxRuntime {
         stopRequested: false,
       };
       this.currentSession = session;
-      this.patchState({ lastOutcome: null, error: null });
+      this.patchState({ lastOutcome: null, recordingNotice: null, error: null });
       void this.serialize(async () => {
         try {
           await this.applySnapshotResponse(this.backend.recordStart(session.id));
@@ -395,13 +399,11 @@ export class DeckyVoxRuntime {
       // payload already injected text and is waiting in the auto-send delay.
       // Invalidating the session here makes that delay fail closed.
       this.cancelLocalSession();
+      const noSpeech = payload.error_code === "NO_SPEECH";
       this.patchState({
-        lastOutcome:
-          payload.error_code === "NO_SPEECH" ? "No speech recognized" : "Failed",
-        error:
-          payload.error_code === "NO_SPEECH"
-            ? null
-            : payload.error ?? "Transcription failed",
+        lastOutcome: noSpeech ? "No speech recognized" : "Failed",
+        recordingNotice: noSpeech ? "no-speech" : "transcription-failed",
+        error: noSpeech ? null : payload.error ?? "Transcription failed",
       });
       return;
     }
@@ -422,7 +424,11 @@ export class DeckyVoxRuntime {
         session.outputConsumed = true;
         if (decision.reason === "empty_transcript" || decision.reason === "no_speech") {
           this.finishLocalSession(session);
-          this.patchState({ lastOutcome: "No speech recognized", error: null });
+          this.patchState({
+            lastOutcome: "No speech recognized",
+            recordingNotice: "no-speech",
+            error: null,
+          });
         } else if (decision.reason === "transcription_failed") {
           this.finishLocalSession(session);
           this.patchState({ lastOutcome: "Failed", error: payload.error ?? "Transcription failed" });
@@ -450,7 +456,11 @@ export class DeckyVoxRuntime {
     );
     if (this.currentSession === session) {
       this.finishLocalSession(session);
-      this.patchState({ lastOutcome: result.outcome, error: result.error ?? null });
+      this.patchState({
+        lastOutcome: result.outcome,
+        recordingNotice: result.outcome === "Copied to clipboard" ? "copied" : null,
+        error: result.error ?? null,
+      });
     }
   }
 
@@ -569,6 +579,7 @@ export class DeckyVoxRuntime {
       phase: "failed",
       enabled: false,
       cloudConfigured: false,
+      recordingNotice: null,
       error: message,
       bridgeCode: code,
     });

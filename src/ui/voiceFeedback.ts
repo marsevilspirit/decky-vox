@@ -2,6 +2,9 @@
 export const voiceFeedbackStages = {
   listening: "在听",
   transcribing: "转写中",
+  "no-speech": "没听清",
+  "transcription-failed": "转写失败",
+  copied: "已复制到剪贴板",
 } as const;
 
 export const voiceFeedbackStyles = `
@@ -94,6 +97,7 @@ export const voiceFeedbackStyles = `
     height: 16px;
     color: var(--accent);
   }
+  #decky-vox-voice[data-phase="notice"] .decky-vox-wave { display: none; }
   .decky-vox-wave i {
     width: 2px;
     height: var(--bar);

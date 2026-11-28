@@ -233,7 +233,7 @@ function snapshotEvent(
   };
 }
 
-function failedOutputEvent(seq: number, sessionId: number): CoreEvent {
+function failedOutputEvent(seq: number, sessionId: number, code = "TRANSCRIPTION_FAILED"): CoreEvent {
   return {
     v: PROTOCOL_VERSION,
     kind: "event",
@@ -245,7 +245,7 @@ function failedOutputEvent(seq: number, sessionId: number): CoreEvent {
       ok: false,
       text: "",
       error: "transcription failed after output",
-      error_code: "TRANSCRIPTION_FAILED",
+      error_code: code,
     },
   };
 }
@@ -293,6 +293,41 @@ async function waitFor(predicate: () => boolean, message: string): Promise<void>
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
   throw new Error(message);
+}
+
+for (const [result, notice, event] of [
+  ["no speech", "no-speech", failedOutputEvent(1, 1, "NO_SPEECH")],
+  ["blank transcript", "no-speech", outputEvent(INSTANCE_ID, 1, 1, " \t")],
+  ["cloud failure", "transcription-failed", failedOutputEvent(1, 1, "CLOUD_CONNECTION_FAILED")],
+  ["clipboard output", "copied", outputEvent(INSTANCE_ID, 1, 1, "已识别的文字")],
+] as const) {
+  test(`${result} shows a recording notice and allows immediate R4 retake`, async () => {
+    const backend = new FakeBackend();
+    const output = createOutputTracker();
+    if (notice === "copied") backend.settings.output_mode = "clipboard";
+    const harness = createRuntime(backend, output.coordinator);
+    await waitFor(() => harness.runtime.getState().phase === "ready", "runtime did not initialize");
+
+    harness.press(r4(true));
+    await waitFor(() => harness.runtime.getState().phase === "recording", "session did not start");
+    harness.press(r4(false));
+    await waitFor(() => backend.calls.includes("record_stop:1"), "session did not stop");
+
+    backend.emitCore(event);
+    const error = notice === "transcription-failed"
+      ? { code: "CLOUD_CONNECTION_FAILED", message: "Cloud request failed" }
+      : null;
+    if (error) backend.emitCore({ ...event, seq: 2, name: "error", payload: error });
+    backend.emitCore(snapshotEvent(3, "ready", true, error, backend.settings));
+    await waitFor(() => harness.runtime.getState().lastOutcome !== null, "session did not finish");
+    assert.equal(harness.runtime.getState().recordingNotice, notice);
+    assert.deepEqual(output.copied, notice === "copied" ? ["已识别的文字"] : []);
+    assert.deepEqual(output.texts, []);
+
+    harness.press(r4(true));
+    assert.equal(harness.runtime.getState().recordingNotice, null);
+    await waitFor(() => backend.calls.includes("record_start:2"), "retake did not start");
+  });
 }
 
 test("snapshot responses accept objects and reject non-object values", () => {

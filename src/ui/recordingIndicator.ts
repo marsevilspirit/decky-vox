@@ -1,5 +1,5 @@
 import { Router } from "@decky/ui";
-import type { DeckyVoxRuntime } from "../runtime/deckyVoxRuntime";
+import type { DeckyVoxRuntime, RecordingNotice } from "../runtime/deckyVoxRuntime";
 import {
   voiceFeedbackStages,
   voiceFeedbackStyles,
@@ -27,10 +27,11 @@ type SteamGameWindow = {
   };
 };
 
-type IndicatorContent = number | "transcribing";
+type IndicatorContent = number | "transcribing" | RecordingNotice;
 
 const owner = "Decky Vox Recording";
 const notificationLayer = 1;
+const noticeDurationMs = 2000;
 const page = "data:text/html;charset=utf-8," + encodeURIComponent(`
 <!doctype html>
 <html lang="zh-CN">
@@ -54,12 +55,13 @@ const page = "data:text/html;charset=utf-8," + encodeURIComponent(`
   function draw() {
     const content = location.hash.slice(1);
     if (!content) return;
-    const phase = content === "transcribing" ? "transcribing" : "listening";
-    surface.dataset.phase = phase;
+    const stage = Object.hasOwn(stages, content) ? content : "listening";
+    const listening = stage === "listening";
+    surface.dataset.phase = listening || stage === "transcribing" ? stage : "notice";
     surface.setAttribute("data-visible", "");
-    const level = phase === "listening" ? Number(content) / 100 : 0;
+    const level = listening ? Number(content) / 100 : 0;
     surface.style.setProperty("--decky-vox-level", level);
-    const text = "听写 · " + stages[phase];
+    const text = "听写 · " + stages[stage];
     if (step.textContent !== text) step.textContent = text;
   }
 
@@ -146,6 +148,8 @@ function openIndicator(win: SteamGameWindow, content: IndicatorContent) {
 export function installRecordingIndicator(runtime: DeckyVoxRuntime): () => void {
   let indicator: ReturnType<typeof openIndicator>;
   let unavailable = false;
+  let shownNotice: RecordingNotice | null = null;
+  let noticeTimer: number | undefined;
 
   function close() {
     const previous = indicator;
@@ -157,9 +161,36 @@ export function installRecordingIndicator(runtime: DeckyVoxRuntime): () => void 
     }
   }
 
-  const unsubscribe = runtime.subscribe(() => {
+  function clearNoticeTimer() {
+    if (noticeTimer !== undefined) window.clearTimeout(noticeTimer);
+    noticeTimer = undefined;
+  }
+
+  function refresh() {
     const status = runtime.visibleStatus();
-    if (status !== "Recording" && status !== "Transcribing") {
+    const state = runtime.getState();
+    const notice = state.phase === "ready" && state.enabled &&
+      state.controllerReady && state.cloudConfigured ? state.recordingNotice : null;
+    if (!state.recordingNotice) shownNotice = null;
+    if (!notice || notice !== shownNotice) {
+      clearNoticeTimer();
+      if (notice) {
+        shownNotice = notice;
+        noticeTimer = window.setTimeout(() => {
+          noticeTimer = undefined;
+          refresh();
+        }, noticeDurationMs);
+      }
+    }
+
+    let content: IndicatorContent | null = noticeTimer === undefined ? null : notice;
+    if (status === "Recording") {
+      content = state.micLevel;
+    } else if (status === "Transcribing" || (state.phase === "transcribing" && state.recordingNotice)) {
+      // A failed output can arrive before the final ready snapshot.
+      content = "transcribing";
+    }
+    if (content === null) {
       close();
       unavailable = false;
       return;
@@ -168,7 +199,6 @@ export function installRecordingIndicator(runtime: DeckyVoxRuntime): () => void 
       const win = gameWindow();
       if (indicator && indicator.win !== win) close();
       if (!win || unavailable) return;
-      const content = status === "Transcribing" ? "transcribing" : runtime.getState().micLevel;
       if (indicator) indicator.update(content);
       else indicator = openIndicator(win, content);
       unavailable = indicator === undefined;
@@ -176,10 +206,13 @@ export function installRecordingIndicator(runtime: DeckyVoxRuntime): () => void 
       unavailable = true;
       close();
     }
-  });
+  }
+
+  const unsubscribe = runtime.subscribe(refresh);
 
   return () => {
     unsubscribe();
+    clearNoticeTimer();
     close();
   };
 }

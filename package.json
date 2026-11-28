@@ -1,6 +1,6 @@
 {
   "name": "decky-vox",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Cloud push-to-talk voice typing for Steam Deck with native text input and optional auto-send.",
   "type": "module",
   "packageManager": "pnpm@9.15.9",
