@@ -49,6 +49,7 @@ export interface RuntimeState {
 interface ActiveSession {
   id: number;
   startOutputMode: OutputMode;
+  isTargetCurrent: () => boolean;
   outputConsumed: boolean;
   stopRequested: boolean;
 }
@@ -62,6 +63,7 @@ type ControllerRegistrar = (
 
 interface RuntimeDependencies {
   registerController: ControllerRegistrar;
+  captureTarget: () => () => boolean;
 }
 
 const INITIAL_STATE: RuntimeState = {
@@ -101,6 +103,7 @@ export class DeckyVoxRuntime {
   private started = false;
   private disposed = false;
   private readonly registerController: ControllerRegistrar;
+  private readonly captureTarget: RuntimeDependencies["captureTarget"];
 
   constructor(
     private readonly backend: BackendClient,
@@ -108,6 +111,7 @@ export class DeckyVoxRuntime {
     dependencies: RuntimeDependencies,
   ) {
     this.registerController = dependencies.registerController;
+    this.captureTarget = dependencies.captureTarget;
   }
 
   start(): void {
@@ -271,6 +275,7 @@ export class DeckyVoxRuntime {
           !this.autoSendAcknowledged
             ? "steam_input"
             : this.state.settings.output_mode,
+        isTargetCurrent: this.captureTarget(),
         outputConsumed: false,
         stopRequested: false,
       };
@@ -453,6 +458,7 @@ export class DeckyVoxRuntime {
         this.state.phase === "ready" &&
         this.state.error === null &&
         this.state.bridgeCode === null,
+      session.isTargetCurrent,
     );
     if (this.currentSession === session) {
       this.finishLocalSession(session);

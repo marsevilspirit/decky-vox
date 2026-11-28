@@ -5,6 +5,7 @@ import { FaMicrophone } from "react-icons/fa";
 import { createBackendClient, registerDeckGripInput } from "./api/backend";
 import { createSteamTextInput } from "./runtime/controllerInput";
 import { DeckyVoxRuntime } from "./runtime/deckyVoxRuntime";
+import { captureSteamTarget } from "./runtime/steamFocus";
 import {
   OutputCoordinator,
   createBrowserClipboardWriter,
@@ -18,6 +19,7 @@ export default definePlugin(() => {
     createBrowserClipboardWriter(),
   );
   const runtime = new DeckyVoxRuntime(createBackendClient(steamUiSoundsEnabled), output, {
+    captureTarget: captureSteamTarget,
     registerController: registerDeckGripInput,
   });
 

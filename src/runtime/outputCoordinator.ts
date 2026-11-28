@@ -29,6 +29,7 @@ export type Delay = (milliseconds: number) => Promise<void>;
 
 const defaultDelay: Delay = (milliseconds) =>
   new Promise((resolve) => globalThis.setTimeout(resolve, milliseconds));
+const targetClipboardFailure = "Steam input target could not be verified and clipboard failed";
 
 export class OutputCoordinator {
   private disposed = false;
@@ -51,6 +52,7 @@ export class OutputCoordinator {
     decision: Exclude<OutputDecision, { kind: "ignore" }>,
     sendDelayMs: number,
     maySendReturn: () => boolean,
+    isTargetCurrent: () => boolean,
   ): Promise<OutputResult> {
     if (this.disposed) return { outcome: "Failed", error: "Output coordinator is stopped" };
 
@@ -61,6 +63,7 @@ export class OutputCoordinator {
     if (typeof this.steam.sendText !== "function") {
       return this.copy(decision.text, "Steam text input is unavailable and clipboard failed");
     }
+    if (!isTargetCurrent()) return this.copy(decision.text, targetClipboardFailure);
     try {
       this.steam.sendText(decision.text);
     } catch (error) {
@@ -80,6 +83,12 @@ export class OutputCoordinator {
 
     await this.delay(sendDelayMs);
     if (this.disposed || !maySendReturn()) return { outcome: "Input completed" };
+    if (!isTargetCurrent()) {
+      const result = await this.copy(decision.text, targetClipboardFailure);
+      return result.outcome === "Failed"
+        ? { ...result, outcome: "Input completed; auto-send failed" }
+        : result;
+    }
 
     let keyError: string | undefined;
     try {

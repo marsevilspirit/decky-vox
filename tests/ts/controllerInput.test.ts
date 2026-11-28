@@ -43,6 +43,7 @@ test("disappearing SendText falls back to clipboard and never presses Return", a
       { kind: "steam_input", text: "只能复制", autoSend: true },
       250,
       () => true,
+      () => true,
     );
     assert.deepEqual(copied, ["只能复制"]);
     assert.deepEqual(keyCalls, []);
@@ -80,6 +81,7 @@ test("disappearing SetKeyState cannot report Sent or duplicate injected text", a
     const result = await coordinator.execute(
       { kind: "steam_input", text: "已经注入", autoSend: true },
       250,
+      () => true,
       () => true,
     );
     assert.deepEqual(injected, ["已经注入"]);

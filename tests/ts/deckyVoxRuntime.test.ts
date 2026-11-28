@@ -159,11 +159,13 @@ function createRuntime(
   backend: FakeBackend,
   output = createOutputTracker().coordinator,
   controllerDisposeThrows = false,
+  captureTarget = () => () => true,
 ): RuntimeHarness {
   let handler: ((event: ControllerButtonEvent) => void) | null = null;
   let disposeCalls = 0;
   let status: ((ready: boolean, error: string | null) => void) | null = null;
   const runtime = new DeckyVoxRuntime(backend, output, {
+    captureTarget,
     registerController: (registeredHandler, onReady) => {
       handler = registeredHandler;
       status = onReady;
@@ -274,8 +276,9 @@ function controlledSendDelay(): ControlledSendDelay {
 async function beginPendingAutoSend(
   backend: FakeBackend,
   output: OutputTracker,
+  captureTarget?: () => () => boolean,
 ): Promise<RuntimeHarness> {
-  const harness = createRuntime(backend, output.coordinator);
+  const harness = createRuntime(backend, output.coordinator, false, captureTarget);
   await waitFor(() => harness.runtime.getState().phase === "ready", "runtime did not initialize");
   await harness.runtime.updateSettings({ output_mode: "steam_input_send" });
   harness.press(r4(true));
@@ -294,6 +297,53 @@ async function waitFor(predicate: () => boolean, message: string): Promise<void>
   }
   throw new Error(message);
 }
+
+test("switching targets while transcription is pending copies without writing to Steam", async (t) => {
+  const backend = new FakeBackend();
+  const output = createOutputTracker();
+  let focusedTarget = "original";
+  const harness = createRuntime(backend, output.coordinator, false, () => {
+    const target = focusedTarget;
+    return () => focusedTarget === target;
+  });
+  t.after(() => harness.runtime.dispose());
+  await waitFor(() => harness.runtime.getState().phase === "ready", "runtime did not initialize");
+  harness.press(r4(true));
+  harness.press(r4(false));
+  await waitFor(() => backend.calls.includes("record_stop:1"), "session did not stop");
+
+  focusedTarget = "new recipient";
+  backend.emitCore(outputEvent(INSTANCE_ID, 1, 1, "我的原话"));
+  backend.emitCore(snapshotEvent(2, "ready", true, null, backend.settings));
+  await waitFor(() => harness.runtime.getState().lastOutcome !== null, "output did not finish");
+
+  assert.deepEqual(output.texts, []);
+  assert.deepEqual(output.keys, []);
+  assert.deepEqual(output.copied, ["我的原话"]);
+  assert.equal(harness.runtime.getState().recordingNotice, "copied");
+});
+
+test("switching targets during the auto-send delay copies the draft and suppresses Enter", async (t) => {
+  const backend = new FakeBackend();
+  const controlled = controlledSendDelay();
+  const output = createOutputTracker(controlled.delay);
+  let focusedTarget = "original";
+  const harness = await beginPendingAutoSend(backend, output, () => {
+    const target = focusedTarget;
+    return () => focusedTarget === target;
+  });
+  t.after(() => harness.runtime.dispose());
+  backend.emitCore(snapshotEvent(2, "ready", true));
+
+  focusedTarget = "new recipient";
+  controlled.release();
+  await waitFor(() => harness.runtime.getState().lastOutcome !== null, "output did not finish");
+
+  assert.deepEqual(output.texts, ["待确认发送"]);
+  assert.deepEqual(output.keys, []);
+  assert.deepEqual(output.copied, ["待确认发送"]);
+  assert.equal(harness.runtime.getState().recordingNotice, "copied");
+});
 
 for (const [result, notice, event] of [
   ["no speech", "no-speech", failedOutputEvent(1, 1, "NO_SPEECH")],

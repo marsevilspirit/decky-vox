@@ -20,6 +20,7 @@ test("steam input mode injects once and never presses Return", async () => {
     { kind: "steam_input", text: "你好", autoSend: false },
     250,
     () => true,
+    () => true,
   );
   assert.deepEqual(texts, ["你好"]);
   assert.deepEqual(keys, []);
@@ -42,6 +43,7 @@ test("explicit auto-send waits, presses Return 40, and always releases", async (
   const result = await coordinator.execute(
     { kind: "steam_input", text: "发送", autoSend: true },
     250,
+    () => true,
     () => true,
   );
   assert.deepEqual(actions, [
@@ -77,6 +79,7 @@ test("native injection failure falls back to clipboard and never presses Return"
     { kind: "steam_input", text: "回退", autoSend: true },
     250,
     () => true,
+    () => true,
   );
   assert.deepEqual(copied, ["回退"]);
   assert.deepEqual(keys, []);
@@ -97,6 +100,7 @@ test("cancellation during auto-send delay prevents Return", async () => {
     { kind: "steam_input", text: "不发送", autoSend: true },
     250,
     () => allowed,
+    () => true,
   );
   assert.deepEqual(keys, []);
   assert.equal(result.outcome, "Input completed");
@@ -125,6 +129,7 @@ test("Return press failure still attempts release and never copies duplicate tex
     { kind: "steam_input", text: "已经输入", autoSend: true },
     250,
     () => true,
+    () => true,
   );
   assert.deepEqual(keyStates, [true, false]);
   assert.equal(copied, false);
@@ -151,6 +156,7 @@ test("Return release is retried when the native API throws", async () => {
   const result = await coordinator.execute(
     { kind: "steam_input", text: "release", autoSend: true },
     250,
+    () => true,
     () => true,
   );
   assert.deepEqual(states, [true, false, false]);
