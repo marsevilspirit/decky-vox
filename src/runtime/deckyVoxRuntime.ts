@@ -497,14 +497,17 @@ export class DeckyVoxRuntime {
         this.state.bridgeCode === null,
       session.isTargetCurrent,
     );
-    if (this.currentSession === session) {
-      this.finishLocalSession(session);
-      this.patchState({
-        lastOutcome: result.outcome,
-        recordingNotice: result.outcome === "Copied to clipboard" ? "copied" : null,
-        error: result.error ?? null,
-      });
+    if (this.currentSession !== session) return;
+    if (Date.now() >= session.transcriptionDeadline) {
+      this.expireTranscription(session);
+      return;
     }
+    this.finishLocalSession(session);
+    this.patchState({
+      lastOutcome: result.outcome,
+      recordingNotice: result.outcome === "Copied to clipboard" ? "copied" : null,
+      error: result.error ?? null,
+    });
   }
 
   private applyErrorEvent(value: unknown): void {

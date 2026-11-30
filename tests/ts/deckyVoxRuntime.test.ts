@@ -573,6 +573,31 @@ test("late output cannot type or send when the watchdog callback is delayed", as
   assert.deepEqual(output.keys, []);
 });
 
+test("an auto-send that crosses the deadline reports a timeout", async (t) => {
+  const backend = new FakeBackend();
+  backend.settings.output_mode = "steam_input_send";
+  const sendDelay = controlledSendDelay();
+  const output = createOutputTracker(sendDelay.delay);
+  const harness = createRuntime(backend, output.coordinator);
+  t.after(() => harness.runtime.dispose());
+  await waitFor(() => harness.runtime.visibleStatus() === "Ready", "runtime did not initialize");
+  harness.press(r4(true));
+  await waitFor(() => harness.runtime.visibleStatus() === "Recording", "recording did not start");
+  t.mock.timers.enable({ apis: ["Date"] });
+  harness.press(r4(false));
+  await waitFor(() => backend.calls.includes("record_stop:1"), "record_stop did not start");
+  t.mock.timers.setTime(39_999);
+  backend.emitCore(outputEvent(INSTANCE_ID, 1, 1, "已写入草稿"));
+  backend.emitCore(snapshotEvent(2, "ready", true, null, backend.settings));
+  assert.deepEqual(output.texts, ["已写入草稿"]);
+
+  t.mock.timers.setTime(40_001);
+  sendDelay.release();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(harness.runtime.getState().recordingNotice, "transcription-timeout");
+  assert.deepEqual(output.keys, []);
+});
+
 test("clipboard write stalls after the core is Ready and times out without blocking R4", async (t) => {
   const backend = new FakeBackend();
   backend.settings.output_mode = "clipboard";
