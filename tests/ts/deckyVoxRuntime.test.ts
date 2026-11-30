@@ -41,6 +41,8 @@ class FakeBackend implements BackendClient {
   coreListener: ((event: CoreEvent) => void) | null = null;
   bridgeListener: ((status: BridgeStatus) => void) | null = null;
   deferredStart: Promise<CoreSnapshot> | null = null;
+  deferredStop: Promise<CoreSnapshot> | null = null;
+  deferredUpdate: Promise<CoreSnapshot> | null = null;
   failUpdateSettings = false;
   failRecordStop = false;
   helloFailures = 0;
@@ -66,7 +68,7 @@ class FakeBackend implements BackendClient {
     this.calls.push("update_settings");
     if (this.failUpdateSettings) throw new Error("settings update failed");
     this.settings = { ...settings };
-    return snapshot("ready", true, { settings: this.settings });
+    return this.deferredUpdate ?? snapshot("ready", true, { settings: this.settings });
   }
 
   async setEnabled(enabled: boolean) {
@@ -86,7 +88,7 @@ class FakeBackend implements BackendClient {
   async recordStop(sessionId: number) {
     this.calls.push(`record_stop:${sessionId}`);
     if (this.failRecordStop) throw new Error("record stop failed");
-    return snapshot("transcribing", true, { settings: this.settings });
+    return this.deferredStop ?? snapshot("transcribing", true, { settings: this.settings });
   }
 
   async cancelSession(sessionId: number | null) {
@@ -495,6 +497,132 @@ test("microphone startup failure does not play the start cue", async (t) => {
   rejectStart(new Error("microphone did not produce samples"));
   await waitFor(() => harness.runtime.visibleStatus() === "Failed", "failure did not reach runtime");
   assert.equal(backend.calls.some((call) => call.startsWith("recording_start_cue:")), false);
+});
+
+test("transcription times out while record_stop is unanswered and the next R4 recording starts", async (t) => {
+  const backend = new FakeBackend();
+  let rejectStop!: (error: Error) => void;
+  backend.deferredStop = new Promise((_, reject) => { rejectStop = reject; });
+  const output = createOutputTracker();
+  const harness = createRuntime(backend, output.coordinator);
+  t.after(() => harness.runtime.dispose());
+  await waitFor(() => harness.runtime.visibleStatus() === "Ready", "runtime did not initialize");
+  harness.press(r4(true));
+  await waitFor(() => harness.runtime.visibleStatus() === "Recording", "recording did not start");
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  harness.press(r4(false));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.ok(backend.calls.includes("record_stop:1"));
+  t.mock.timers.tick(40_000);
+  assert.notEqual(harness.runtime.visibleStatus(), "Transcribing");
+  assert.equal(harness.runtime.getState().recordingNotice, "transcription-timeout");
+  t.mock.timers.reset();
+
+  await waitFor(
+    () => backend.calls.includes("cancel_session:1") && harness.runtime.getState().phase === "ready",
+    "the timed-out session was not cancelled",
+  );
+  harness.press(r4(true));
+  await waitFor(() => harness.runtime.visibleStatus() === "Recording", "R4 could not start a new session");
+  assert.ok(backend.calls.includes("record_start:2"));
+  rejectStop(new Error("late stop acknowledgement"));
+  backend.emitCore(outputEvent(INSTANCE_ID, 1, 1));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(harness.runtime.visibleStatus(), "Recording");
+  assert.deepEqual(output.texts, []);
+  assert.deepEqual(output.keys, []);
+});
+
+test("a queued settings snapshot preserves a quick R4 press and release", async (t) => {
+  const backend = new FakeBackend();
+  let finishUpdate!: (value: CoreSnapshot) => void;
+  backend.deferredUpdate = new Promise((resolve) => { finishUpdate = resolve; });
+  const harness = createRuntime(backend);
+  t.after(() => harness.runtime.dispose());
+  await waitFor(() => harness.runtime.visibleStatus() === "Ready", "runtime did not initialize");
+  const update = harness.runtime.updateSettings({ language: "zh" });
+  await waitFor(() => backend.calls.includes("update_settings"), "settings RPC did not start");
+  harness.press(r4(true));
+  harness.press(r4(false));
+  finishUpdate(snapshot("ready", true, { settings: backend.settings }));
+  await update;
+  await waitFor(() => backend.calls.includes("record_stop:1"), "settings snapshot discarded the R4 release");
+  assert.ok(backend.calls.includes("record_start:1"));
+  assert.equal(harness.runtime.visibleStatus(), "Transcribing");
+});
+
+test("late output cannot type or send when the watchdog callback is delayed", async (t) => {
+  const backend = new FakeBackend();
+  backend.settings.output_mode = "steam_input_send";
+  const output = createOutputTracker();
+  const harness = createRuntime(backend, output.coordinator);
+  t.after(() => harness.runtime.dispose());
+  await waitFor(() => harness.runtime.visibleStatus() === "Ready", "runtime did not initialize");
+  harness.press(r4(true));
+  await waitFor(() => harness.runtime.visibleStatus() === "Recording", "recording did not start");
+  t.mock.timers.enable({ apis: ["Date"] });
+  harness.press(r4(false));
+  await waitFor(() => backend.calls.includes("record_stop:1"), "record_stop did not start");
+  t.mock.timers.setTime(40_001);
+  backend.emitCore(outputEvent(INSTANCE_ID, 1, 1));
+  backend.emitCore(snapshotEvent(2, "ready", true, null, backend.settings));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(harness.runtime.getState().recordingNotice, "transcription-timeout");
+  assert.deepEqual(output.texts, []);
+  assert.deepEqual(output.keys, []);
+});
+
+test("an auto-send that crosses the deadline reports a timeout", async (t) => {
+  const backend = new FakeBackend();
+  backend.settings.output_mode = "steam_input_send";
+  const sendDelay = controlledSendDelay();
+  const output = createOutputTracker(sendDelay.delay);
+  const harness = createRuntime(backend, output.coordinator);
+  t.after(() => harness.runtime.dispose());
+  await waitFor(() => harness.runtime.visibleStatus() === "Ready", "runtime did not initialize");
+  harness.press(r4(true));
+  await waitFor(() => harness.runtime.visibleStatus() === "Recording", "recording did not start");
+  t.mock.timers.enable({ apis: ["Date"] });
+  harness.press(r4(false));
+  await waitFor(() => backend.calls.includes("record_stop:1"), "record_stop did not start");
+  t.mock.timers.setTime(39_999);
+  backend.emitCore(outputEvent(INSTANCE_ID, 1, 1, "已写入草稿"));
+  backend.emitCore(snapshotEvent(2, "ready", true, null, backend.settings));
+  assert.deepEqual(output.texts, ["已写入草稿"]);
+
+  t.mock.timers.setTime(40_001);
+  sendDelay.release();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(harness.runtime.getState().recordingNotice, "transcription-timeout");
+  assert.deepEqual(output.keys, []);
+});
+
+test("clipboard write stalls after the core is Ready and times out without blocking R4", async (t) => {
+  const backend = new FakeBackend();
+  backend.settings.output_mode = "clipboard";
+  const clipboard = new OutputCoordinator({}, {
+    writeText: () => new Promise<boolean>(() => {}),
+  });
+  const harness = createRuntime(backend, clipboard);
+  t.after(() => harness.runtime.dispose());
+  await waitFor(() => harness.runtime.visibleStatus() === "Ready", "runtime did not initialize");
+  harness.press(r4(true));
+  await waitFor(() => harness.runtime.visibleStatus() === "Recording", "recording did not start");
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  harness.press(r4(false));
+  backend.emitCore(outputEvent(INSTANCE_ID, 1, 1, "测试文字"));
+  backend.emitCore(snapshotEvent(2, "ready", true, null, backend.settings));
+  assert.equal(harness.runtime.visibleStatus(), "Transcribing");
+  t.mock.timers.tick(40_000);
+  assert.equal(harness.runtime.getState().recordingNotice, "transcription-timeout");
+  assert.equal(harness.runtime.getState().phase, "ready");
+  t.mock.timers.reset();
+
+  harness.press(r4(true));
+  await waitFor(() => backend.calls.includes("record_start:2"), "clipboard still blocked R4");
+  assert.equal(backend.calls.includes("cancel_session:1"), false);
 });
 
 test("old instance, duplicate sequence, and stale session outputs are rejected", async () => {

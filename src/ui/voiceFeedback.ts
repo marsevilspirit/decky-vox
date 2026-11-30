@@ -4,6 +4,7 @@ export const voiceFeedbackStages = {
   transcribing: "转写中",
   "no-speech": "没听清",
   "transcription-failed": "转写失败",
+  "transcription-timeout": "转写超时",
   copied: "已复制到剪贴板",
 } as const;
 
