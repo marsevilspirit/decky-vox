@@ -169,7 +169,8 @@ export function installRecordingIndicator(runtime: DeckyVoxRuntime): () => void 
   function refresh() {
     const status = runtime.visibleStatus();
     const state = runtime.getState();
-    const notice = state.phase === "ready" && state.enabled &&
+    const finished = state.phase === "ready" || state.phase === "failed";
+    const notice = finished && state.enabled &&
       state.controllerReady && state.cloudConfigured ? state.recordingNotice : null;
     if (!state.recordingNotice) shownNotice = null;
     if (!notice || notice !== shownNotice) {

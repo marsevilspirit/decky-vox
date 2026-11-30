@@ -29,7 +29,7 @@ export type VisibleStatus =
   | "Transcribing"
   | "Failed";
 
-export type RecordingNotice = "no-speech" | "transcription-failed" | "copied";
+export type RecordingNotice = "no-speech" | "transcription-failed" | "transcription-timeout" | "copied";
 
 export interface RuntimeState {
   initialized: boolean;
@@ -52,6 +52,10 @@ interface ActiveSession {
   isTargetCurrent: () => boolean;
   outputConsumed: boolean;
   stopRequested: boolean;
+  backendSessionObserved: boolean;
+  transcriptionDeadline: number;
+  commandsFinished: Promise<null>;
+  finishCommands: () => void;
 }
 
 type StateListener = () => void;
@@ -81,6 +85,9 @@ const INITIAL_STATE: RuntimeState = {
   bridgeCode: null,
 };
 
+// Allow time for the 30-second cloud request, recorder shutdown, and IPC.
+const TRANSCRIPTION_TIMEOUT_MS = 40_000;
+
 export class DeckyVoxRuntime {
   private state: RuntimeState = { ...INITIAL_STATE, settings: { ...DEFAULT_SETTINGS } };
   private readonly listeners = new Set<StateListener>();
@@ -96,6 +103,7 @@ export class DeckyVoxRuntime {
   private lastEventSeq = -1;
   private nextSessionId = 1;
   private currentSession: ActiveSession | null = null;
+  private transcriptionTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
   private autoSendAcknowledged = false;
   private commandTail: Promise<void> = Promise.resolve();
   private initializationInFlight = false;
@@ -268,6 +276,10 @@ export class DeckyVoxRuntime {
         this.ptt.reset();
         return;
       }
+      let finishCommands!: () => void;
+      const commandsFinished = new Promise<null>((resolve) => {
+        finishCommands = () => resolve(null);
+      });
       const session: ActiveSession = {
         id: this.nextSessionId++,
         startOutputMode:
@@ -278,12 +290,20 @@ export class DeckyVoxRuntime {
         isTargetCurrent: this.captureTarget(),
         outputConsumed: false,
         stopRequested: false,
+        backendSessionObserved: false,
+        transcriptionDeadline: Infinity,
+        commandsFinished,
+        finishCommands,
       };
       this.currentSession = session;
       this.patchState({ lastOutcome: null, recordingNotice: null, error: null });
       void this.serialize(async () => {
+        if (this.currentSession !== session) return;
         try {
-          const snapshot = await this.backend.recordStart(session.id);
+          const snapshot = await Promise.race([
+            this.backend.recordStart(session.id), session.commandsFinished,
+          ]);
+          if (!snapshot || this.currentSession !== session) return;
           this.applySnapshot(snapshot);
           if (
             snapshot.phase === "recording" &&
@@ -294,10 +314,9 @@ export class DeckyVoxRuntime {
             void this.backend.playRecordingStartCue(session.id).catch(() => {});
           }
         } catch (error) {
-          if (this.currentSession === session) {
-            this.cancelLocalSession();
-            this.patchState({ phase: "failed" });
-          }
+          if (this.currentSession !== session) return;
+          this.cancelLocalSession();
+          this.patchState({ phase: "failed" });
           throw error;
         }
       }).catch(() => {});
@@ -309,14 +328,17 @@ export class DeckyVoxRuntime {
     session.stopRequested = true;
     this.patchState({ phase: "transcribing" });
     void this.serialize(async () => {
+      if (this.currentSession !== session) return;
       try {
-        await this.applySnapshotResponse(this.backend.recordStop(session.id));
+        const snapshot = await Promise.race([
+          this.backend.recordStop(session.id), session.commandsFinished,
+        ]);
+        if (snapshot && this.currentSession === session) this.applySnapshot(snapshot);
       } catch (error) {
-        if (this.currentSession === session) {
-          this.cancelLocalSession();
-          this.patchState({ phase: "failed" });
-        }
-        await this.bestEffortCancelBackend(session.id);
+        if (this.currentSession !== session) return;
+        this.cancelLocalSession();
+        this.patchState({ phase: "failed" });
+        void this.bestEffortCancelBackend(session.id);
         throw error;
       }
     }).catch(() => {});
@@ -408,6 +430,10 @@ export class DeckyVoxRuntime {
 
   private async handleOutput(payload: OutputEventPayload, instanceId: string): Promise<void> {
     const session = this.currentSession;
+    if (session && payload.session_id === session.id && Date.now() >= session.transcriptionDeadline) {
+      this.expireTranscription(session);
+      return;
+    }
     if (session && payload.session_id === session.id && !payload.ok) {
       // A failure for the active session is authoritative even if a successful
       // payload already injected text and is waiting in the auto-send delay.
@@ -453,6 +479,7 @@ export class DeckyVoxRuntime {
 
     if (!session) return;
     session.outputConsumed = true;
+    this.watchTranscription(session);
     const result = await this.output.execute(
       decision,
       this.state.settings.send_delay_ms,
@@ -461,6 +488,7 @@ export class DeckyVoxRuntime {
         this.state.enabled &&
         this.currentInstanceId === instanceId &&
         this.currentSession === session &&
+        Date.now() < session.transcriptionDeadline &&
         session.startOutputMode === "steam_input_send" &&
         this.autoSendAcknowledged &&
         this.state.settings.output_mode === "steam_input_send" &&
@@ -532,24 +560,28 @@ export class DeckyVoxRuntime {
       // never become eligible for Enter again, even if a later snapshot is Ready.
       this.cancelLocalSession();
     }
-    if (
-      this.currentSession &&
-      !this.currentSession.outputConsumed &&
-      previousPhase !== "ready" &&
-      (phase === "ready" ||
-        phase === "stopped" ||
-        phase === "setup_required" ||
-        phase === "failed")
-    ) {
-      this.cancelLocalSession();
+    if (this.currentSession) {
+      if (phase === "recording" || phase === "transcribing") {
+        this.currentSession.backendSessionObserved = true;
+      } else if (phase === "ready" && this.currentSession.backendSessionObserved &&
+                 !this.currentSession.outputConsumed) {
+        this.cancelLocalSession();
+      }
     }
     if (phase === "ready" && previousPhase !== "ready" && this.currentSession === null) {
       this.ptt.reset();
     }
+    const session = this.currentSession;
+    const backendWorking = phase === "recording" || phase === "transcribing";
+    const stopPending = session?.stopRequested && (phase === "recording" ||
+      (phase === "ready" && !session.backendSessionObserved && !session.outputConsumed));
+    if (backendWorking && !session && this.state.recordingNotice === "transcription-timeout") {
+      return;
+    }
     this.patchState({
       initialized: true,
       settings,
-      phase: phase === "recording" && this.currentSession?.stopRequested ? "transcribing" : phase,
+      phase: stopPending ? "transcribing" : phase,
       enabled: snapshot.enabled === true,
       cloudConfigured: snapshot.cloud_configured === true,
       error: snapshotError,
@@ -557,9 +589,44 @@ export class DeckyVoxRuntime {
     });
   }
 
+  private watchTranscription(session: ActiveSession): void {
+    if (this.transcriptionTimer !== undefined) return;
+    session.transcriptionDeadline = Date.now() + TRANSCRIPTION_TIMEOUT_MS;
+    this.transcriptionTimer = globalThis.setTimeout(
+      () => this.expireTranscription(session), TRANSCRIPTION_TIMEOUT_MS,
+    );
+  }
+
+  private expireTranscription(session: ActiveSession): void {
+    if (this.currentSession !== session) return;
+    const coreReady = this.state.phase === "ready";
+    this.cancelLocalSession();
+    this.patchState({
+      phase: coreReady ? "ready" : "failed",
+      lastOutcome: "Failed",
+      recordingNotice: "transcription-timeout",
+      error: "Transcription timed out",
+    });
+    if (!coreReady) {
+      // The matching Ready event can arrive even when the cancellation RPC has no reply.
+      void this.backend.cancelSession(session.id).then((snapshot) => {
+        if (!this.currentSession && this.state.recordingNotice === "transcription-timeout") {
+          this.applySnapshot(snapshot);
+        }
+      }).catch(() => {});
+    }
+  }
+
+  private clearTranscriptionTimer(): void {
+    globalThis.clearTimeout(this.transcriptionTimer);
+    this.transcriptionTimer = undefined;
+  }
+
   private cancelLocalSession(): number | null {
     const session = this.currentSession;
+    this.clearTranscriptionTimer();
     this.currentSession = null;
+    session?.finishCommands();
     bestEffort(() => this.ptt.reset());
     bestEffort(() => this.output.releaseReturn());
     return session?.id ?? null;
@@ -580,7 +647,9 @@ export class DeckyVoxRuntime {
 
   private finishLocalSession(session: ActiveSession): void {
     if (this.currentSession !== session) return;
+    this.clearTranscriptionTimer();
     this.currentSession = null;
+    session.finishCommands();
     this.ptt.reset();
   }
 
@@ -619,6 +688,9 @@ export class DeckyVoxRuntime {
     const state = { ...this.state, ...patch };
     if (state.phase !== "recording") state.micLevel = 0;
     this.state = state;
+    if (state.phase === "transcribing" && this.currentSession) {
+      this.watchTranscription(this.currentSession);
+    }
     for (const listener of this.listeners) listener();
   }
 }
